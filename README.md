@@ -45,11 +45,11 @@ TeX-edit-make filename.pdf
 - Ctrl-O = Open the saved PDF in the default viewer
 - Ctrl-E = Recompile the last saved source
 - Ctrl-L = View the saved compiler log
-- Ctrl-K = Create new SVG file and open it in Inkscape.
+- Ctrl-K = Create an SVG figure and open it in Inkscape. Escape cancels the prompt.
 
 - Ctrl-C = Copy the selection to the clipboard without adding a trailing newline.
-- Ctrl-V = Paste clipboard text, preserving line breaks (LF, CRLF or CR) and blank lines.
-- Ctrl-X = Cut highlighted text to the clipboard. With no selection, leave the document and clipboard unchanged.
+- Ctrl-V = Paste text literally, preserving tabs, line breaks (LF, CRLF or CR) and blank lines. Pasted tabs never trigger autocomplete.
+- Ctrl-X = Cut highlighted text after copying it successfully. If copying fails, the text stays selected. With no selection, the document and clipboard stay unchanged.
 - Shift-Rightarrow = Highlight text one character to the right
 - Shift-Leftarrow = Highlight text one character to the left
 - Shift-Uparrow = Highlight text until the character above the current one
@@ -68,6 +68,9 @@ TeX-edit-make filename.pdf
 - END  = Move to end of line
 
 - TAB = Autocomplete if possible, else puts a tab. Per default a TAB takes up 1 whitespace.
+
+Save a new file with Ctrl-S before using Ctrl-O, Ctrl-E or Ctrl-L. These
+commands use the last saved document and leave any later edits in the editor.
 
 ### Word navigation
 The first step matters when the cursor is one character from a word boundary.
@@ -106,6 +109,21 @@ Text in mathmode is always colored green, so if you forget a "$"-sign somwhere, 
 TeX-editor can help you debug by automatically highlighting the relevant part of the compile error message.
 
 ## Saving embedded figures
+
+Add `\usepackage{svg}` to your preamble. Press Ctrl-K and enter a local
+filename such as `plot.svg` or `Plot 1_v-2.svg`. TeX-edit creates the figure
+in the current directory and inserts the matching `\includesvg{...}` command.
+
+Use a name of up to 255 characters including the `.svg` extension. Uppercase
+and lowercase English letters, digits, dots, underscores, hyphens and internal
+spaces are allowed. Leave out directory paths. The name cannot start with a
+hyphen or space, consist solely of dots before the extension, or have a space
+immediately before the extension. TeX-edit uses lowercase `.svg` for newly
+created files, matching Inkscape's export behaviour.
+
+If a name is invalid, the prompt explains the problem and keeps your entry
+editable. For example, if you entered `plot`, append `.svg` and press Enter
+again. Escape cancels without changing the document.
 
 Ctrl-S and `TeX-edit-compile` share the same compilation script. Update
 the editor and its tools together. For an existing installation, run

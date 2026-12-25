@@ -9,10 +9,12 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -130,7 +132,7 @@ struct highlightClipBoard H;
 void editorProcessKeypress(int c);
 void editorSetStatusMessage(const char *fmt, ...);
 void editorRefreshScreen();
-char *editorPrompt(char *prompt);
+char *editorPrompt(const char *prompt, const char *(*validate)(const char *) = NULL);
 void editorInsertChar(int c);
 void editorMoveCursor(int key);
 void clearHighlight();
@@ -834,23 +836,20 @@ void editorDelRow(int at) {
   E.dirty++;
 }
 
-void editorRowInsertChar(erow *row, int at, int c) {
+static void editorRowInsertString(erow *row, int at, const char *text, size_t len) {
   if (at < 0 || at > row->size) at = row->size;
-  row->chars = (char*)realloc(row->chars, row->size + 2);
-  memmove(&row->chars[at + 1], &row->chars[at], row->size - at + 1);
-  row->size++;
-  row->chars[at] = c;
+  row->chars = (char*)realloc(row->chars, row->size + len + 1);
+  if (!row->chars) die("realloc");
+  memmove(row->chars + at + len, row->chars + at, row->size - at + 1);
+  memcpy(row->chars + at, text, len);
+  row->size += len;
   editorUpdateRow(row);
   E.dirty++;
 }
 
-void editorRowAppendString(erow *row, char *s, size_t len) {
-  row->chars = (char*)realloc(row->chars, row->size + len + 1);
-  memcpy(&row->chars[row->size], s, len);
-  row->size += len;
-  row->chars[row->size] = '\0';
-  editorUpdateRow(row);
-  E.dirty++;
+void editorRowInsertChar(erow *row, int at, int c) {
+  char ch = c;
+  editorRowInsertString(row, at, &ch, 1);
 }
 
 void editorRowDelChar(erow *row, int at) {
@@ -891,6 +890,31 @@ void editorInsertNewline() {
   E.cx = 0;
 }
 
+// Clipboard text and generated TeX are data. Insert each line literally so
+// a tab cannot run autocomplete and other bytes cannot invoke shortcuts.
+static void editorInsertText(const char *text) {
+  while (*text) {
+    size_t len = strcspn(text, "\r\n");
+    if (len) {
+      if (E.cy == E.numrows) editorInsertRow(E.numrows, (char*)"", 0);
+      editorRowInsertString(&E.row[E.cy], E.cx, text, len);
+      E.cx += len;
+      text += len;
+    }
+    if (*text) {
+      if (text[0] == '\r' && text[1] == '\n') ++text;
+      ++text;
+      editorInsertNewline();
+    }
+  }
+  clearHighlight();
+  spellCheck();
+  editorSetStatusMessage("");
+  // Only a subsequent keyboard Tab may accept a suggestion at the new cursor.
+  if (E.cy < E.numrows) detectSnippet(&E.row[E.cy]);
+  else key_commands.canAutoComplete = 0;
+}
+
 void editorDelChar() {
   if (E.cy == E.numrows) return;
   if (E.cx == 0 && E.cy == 0) return;
@@ -901,7 +925,7 @@ void editorDelChar() {
   } else {
     // At column zero, Backspace joins the lines. Keep the cursor at the join.
     E.cx = E.row[E.cy - 1].size;
-    editorRowAppendString(&E.row[E.cy - 1], row->chars, row->size);
+    editorRowInsertString(&E.row[E.cy - 1], E.cx, row->chars, row->size);
     editorDelRow(E.cy);
     E.cy--;
   }
@@ -1160,7 +1184,7 @@ void editorSave() {
   char *filename = E.filename;
   const char *mode = "--save";
   if (!filename) {
-    filename = editorPrompt((char*)"Save as: %s");
+    filename = editorPrompt("Save as: %s");
     if (!filename || !*filename) {
       free(filename);
       editorSetStatusMessage("Save aborted");
@@ -1192,34 +1216,56 @@ void editorSave() {
   if (log) fclose(log);
 }
 
-// Ctrl-K creates the SVG in the current directory. Keep the source reference
-// and the filename queued for the next save in sync.
-void openInkscape() {
-  char command[255];
-  char *filenameSVG;
-  filenameSVG = editorPrompt((char*)"(Remember to usepackage{svg}) Name of figure: %s");
-  strcpy(command, "inkscape --actions='file-new:/usr/share/inkscape/templates/LaTeX_Beamer.svg;export-filename:");
-  strcat(command, filenameSVG);
-  strcat(command, ";export-do'");
-  strcat(command, " >/dev/null 2>&1");
-  system(command);
+// The same name goes into Inkscape's action list, a TeX argument and the
+// archive. Validate it before creating a file or changing the document.
+static const char *figureNameError(const char *name) {
+  size_t len = strlen(name);
+  if (!len) return "Enter a name such as plot.svg.";
+  if (len > NAME_MAX) return "Figure names can have at most 255 characters.";
+  if (strpbrk(name, "/\\")) return "Use a filename without a path, e.g. plot.svg.";
+  if (name[0] == '-' || name[0] == ' ')
+    return "A filename cannot start with a dash or space.";
+  if (len < 4 || strcasecmp(name + len - 4, ".svg") != 0)
+    return "Use the .svg extension, e.g. plot.svg.";
+  if (len == 4 || strspn(name, ". ") >= len - 4)
+    return "Add a name before .svg, e.g. plot.svg.";
+  if (name[len - 5] == ' ') return "Remove the space before .svg.";
+  const char allowed[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._- ";
+  if (strspn(name, allowed) != len)
+    return "Use letters A-Z/a-z, digits, spaces, dots, hyphens or underscores.";
+  return NULL;
+}
 
-  // Feed \includesvg through the usual typing path for syntax highlighting.
-  char texCode[255];
-  strcpy(texCode, "\\includesvg{");
-  strcat(texCode, filenameSVG);
-  strcat(texCode, "}");
-  for (size_t i = 0; i < strlen(texCode); i++) {
-    editorProcessKeypress(texCode[i]);
+void openInkscape() {
+  char *name = editorPrompt("Name of figure (e.g. plot.svg, Esc cancels): %s", figureNameError);
+  if (!name) {
+    editorSetStatusMessage("Figure creation cancelled.");
+    return;
   }
 
-  char command2[255];
-  strcpy(command2, "inkscape ");
-  strcat(command2, filenameSVG);
-  strcat(command2, " >/dev/null 2>&1");
-  system(command2);
+  // Inkscape writes a lowercase extension even when given e.g. .SVG.
+  strcpy(strrchr(name, '.'), ".svg");
+  const char format[] = "--actions=file-new:/usr/share/inkscape/templates/LaTeX_Beamer.svg;"
+                        "export-filename:%s;export-do";
+  char actions[sizeof(format) + NAME_MAX];
+  snprintf(actions, sizeof(actions), format, name);
+  struct stat info;
+  if (!runTool(NULL, NULL, "inkscape", actions) ||
+      stat(name, &info) == -1 || !S_ISREG(info.st_mode) || !info.st_size) {
+    editorSetStatusMessage("Inkscape could not create the figure.");
+    free(name);
+    return;
+  }
 
-  addFigureName(filenameSVG);
+  char reference[sizeof("\\includesvg{}") + NAME_MAX];
+  snprintf(reference, sizeof(reference), "\\includesvg{%s}", name);
+  editorInsertText(reference);
+  addFigureName(name);
+  if (!runTool(NULL, NULL, "inkscape", name))
+    editorSetStatusMessage("Figure created, but Inkscape could not open it.");
+  else
+    editorSetStatusMessage("Include \\usepackage{svg} in the preamble to use this figure.");
+  free(name);
 }
 
 void openPDF() {
@@ -1446,48 +1492,45 @@ void editorPaste() {
     return;
   }
 
-  // The Enter key sends CR. Treat LF, CRLF and CR as one Enter each.
-  for (const char *p = text; *p; ++p) {
-    if (*p == '\r' && p[1] == '\n') ++p;
-    editorProcessKeypress(*p == '\n' ? '\r' : *p);
-  }
+  editorInsertText(text);
   free(text);
 }
 
-void editorCopy(const char *chars) {
-  FILE *clipboard = popen("xsel --clipboard --input", "w");
-  if (!clipboard) {
-    editorSetStatusMessage("Copy failed.");
-    return;
+static bool editorCopy(const char *chars) {
+  // Stage the selection before launching xsel. If xsel exits early (e.g.
+  // without a display), a broken pipe cannot kill the editor mid-cut.
+  FILE *input = tmpfile();
+  bool copied = false;
+  if (input) {
+    for (const char *p = chars; *p; ++p) {
+      if (fputc(*p == '\r' ? '\n' : *p, input) == EOF) break;
+    }
+    copied = !ferror(input) && fflush(input) == 0 && fseek(input, 0, SEEK_SET) == 0 &&
+             runTool(input, NULL, "xsel", "--clipboard", "--input");
+    fclose(input);
   }
-
-  // Write only the selection. Shell echo would append an unwanted newline.
-  // Selections use CR internally, while X11 text uses LF.
-  for (const char *p = chars; *p; ++p) {
-    if (fputc(*p == '\r' ? '\n' : *p, clipboard) == EOF) break;
-  }
-  bool written = !ferror(clipboard) && fflush(clipboard) == 0;
-  if (pclose(clipboard) == 0 && written) {
-    editorSetStatusMessage("Copy successful.");
-  } else {
-    editorSetStatusMessage("Copy failed.");
-  }
+  editorSetStatusMessage(copied ? "Copy successful." : "Copy failed. Selection kept.");
+  return copied;
 }
 
-// The prompt contains a %s placeholder for the current input. Enter gives
-// the caller ownership of the buffer. Escape cancels and returns NULL.
-char *editorPrompt(char *prompt) {
+// An invalid answer stays editable. Enter transfers ownership of a valid
+// answer to the caller. Escape cancels and returns NULL.
+char *editorPrompt(const char *prompt, const char *(*validate)(const char *)) {
   size_t bufsize = 128;
   char *buf = (char*)malloc(bufsize);
+  if (!buf) die("malloc");
 
   size_t buflen = 0;
   buf[0] = '\0';
+  const char *error = NULL;
 
   while (1) {
-    editorSetStatusMessage(prompt, buf);
+    if (error) editorSetStatusMessage("%s  %s", error, buf);
+    else editorSetStatusMessage(prompt, buf);
     editorRefreshScreen();
 
     int c = editorReadKey();
+    error = NULL;
     if (c == DEL_KEY || c == CTRL_KEY('h') || c == BACKSPACE) {
       if (buflen != 0) buf[--buflen] = '\0';
     } else if (c == '\x1b') {
@@ -1495,12 +1538,15 @@ char *editorPrompt(char *prompt) {
       free(buf);
       return NULL;
     } else if (c == '\r') {
-        editorSetStatusMessage("");
-        return buf;
-    } else if (!iscntrl(c) && c < 128) {
+      if (validate) error = validate(buf);
+      if (error) continue;
+      editorSetStatusMessage("");
+      return buf;
+    } else if (c < 128 && !iscntrl((unsigned char)c)) {
       if (buflen == bufsize - 1) {
         bufsize *= 2;
         buf = (char*)realloc(buf, bufsize);
+        if (!buf) die("realloc");
       }
       buf[buflen++] = c;
       buf[buflen] = '\0';
@@ -1550,7 +1596,7 @@ void editorShiftMoveCursor(int key) {
           highlightInsertCharFront('\r');
         }
       } else if(E.cx - 1 < E.row[E.cy].size) {
-        highlightInsertCharFront(E.row[E.cy].render[E.cx-1]);
+        highlightInsertCharFront(E.row[E.cy].chars[E.cx-1]);
       }
       editorMoveCursor(ARROW_LEFT);
       break;
@@ -1561,7 +1607,7 @@ void editorShiftMoveCursor(int key) {
       } else if (E.cx >= E.row[E.cy].size) {
         highlightInsertCharBack('\r');
       } else if(E.cx >= 0) {
-        highlightInsertCharBack(E.row[E.cy].render[E.cx]);
+        highlightInsertCharBack(E.row[E.cy].chars[E.cx]);
       }
       editorMoveCursor(ARROW_RIGHT);
       break;
@@ -1838,7 +1884,8 @@ void editorProcessKeypress(int c) {
     case CTRL_KEY('E'):
     case CTRL_KEY('L'):
     case CTRL_KEY('O'):
-      if (!E.filename) editorSetStatusMessage("Save the document first.");
+      if (!E.filename)
+        editorSetStatusMessage("Save the file with Ctrl-S before using Ctrl-%c.", '@' + c);
       else if (c == CTRL_KEY('E')) compileOnly();
       else if (c == CTRL_KEY('L')) viewTeXLog();
       else openPDF();
@@ -1900,8 +1947,7 @@ void editorProcessKeypress(int c) {
     case CTRL_KEY('X'):
       if (H.size < 2) {
         editorSetStatusMessage("Nothing to cut.");
-      } else {
-        editorCopy(H.chars);
+      } else if (editorCopy(H.chars)) {
         editorProcessKeypress(BACKSPACE);
       }
       break;

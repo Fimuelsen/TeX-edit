@@ -58,7 +58,13 @@ class ProjectTest(unittest.TestCase):
 
         # Keep GUI requests observable without opening windows.
         executable(cls.bin / "xdg-open", 'printf "%s\\n" "$@" >> viewer.args')
-        executable(cls.bin / "inkscape", 'printf "%s\\n" "$@" >> inkscape.args')
+        # Stand in for a successful SVG export as well as recording both calls.
+        executable(cls.bin / "inkscape", r'''
+printf "%s\n" "$@" >> inkscape.args
+if [[ $1 == --actions=* ]]; then
+    name=${1#*;export-filename:}
+    printf '<svg/>' > "${name%;export-do}"
+fi''')
         # An erroneous document must never leave pdfTeX waiting for input.
         executable(cls.bin / "pdflatex", '''
 if [[ $1 == --shell-escape ]]; then shift; fi

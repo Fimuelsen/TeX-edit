@@ -148,7 +148,9 @@ class DocumentTests(ProjectTest):
     def test_02_failed_replacement_preserves_original_and_unsaved_draft(self):
         editor, target = self.unnamed_draft()
         original = target.read_bytes()
-        editor.press("%", ctrl("k"), "missing.svg\r", ctrl("s"), target.name, "\r")
+        editor.press("%", ctrl("k"), "missing.svg\r")
+        (self.cwd / "missing.svg").unlink()
+        editor.press(ctrl("s"), target.name, "\r")
         self.assertIn("Overwrite", editor.message)
         editor.press("Y")
         self.assertIn("Save failed", editor.message)
@@ -297,7 +299,9 @@ class DocumentTests(ProjectTest):
         original = (self.cwd / "book.pdf").read_bytes()
         editor = self.open_editor("book.pdf")
         # Comment the inclusion so this test does not require Inkscape.
-        editor.press(DOWN, DOWN, END, "%", ctrl("k"), "new.svg\r", ctrl("s"))
+        editor.press(DOWN, DOWN, END, "%", ctrl("k"), "new.svg\r")
+        (self.cwd / "new.svg").unlink()
+        editor.press(ctrl("s"))
         self.assertIn("Save failed", editor.message)
         self.assertIn("(modified)", editor.status)
         self.assertEqual((self.cwd / "book.pdf").read_bytes(), original)

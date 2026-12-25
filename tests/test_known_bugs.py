@@ -7,8 +7,8 @@ import unittest
 from zipfile import ZipFile
 
 from tests.support import (
-    DOWN, END, HOME, LEFT, RIGHT, SELECT_LEFT, SELECT_RIGHT, SHIFT_DOWN,
-    SHIFT_RIGHT, ProjectTest, ctrl,
+    DOWN, END, HOME, LEFT, RIGHT, SELECT_RIGHT, SHIFT_DOWN, SHIFT_LEFT,
+    SHIFT_RIGHT, ProjectTest, ctrl, executable,
 )
 from tests.test_documents import article
 
@@ -41,15 +41,30 @@ class KnownBugTests(ProjectTest):
         editor.press("% revised\r", ctrl("s"))
         self.assertEqual(self.saved_source(name), b"% revised\n" + original)
 
-    @known_bug
     def test_03_failed_clipboard_write_keeps_selected_text(self):
         # ProjectTest removes DISPLAY unless we request a private X server.
         editor = self.edit("keep this\n")
         editor.press(SELECT_RIGHT, ctrl("c"))
         self.assertIn("Copy failed", editor.message)
+        before = editor.raw[0], editor.cursor
         editor.press(ctrl("x"))
+        self.assertIn("Copy failed", editor.message)
         self.assertEqual(editor.lines[0], "keep this")
+        self.assertEqual((editor.raw[0], editor.cursor), before)
         self.assertNotIn("(modified)", editor.status)
+        editor.quit()
+
+    def test_03_cut_checks_clipboard_exit_status_before_deleting(self):
+        # A clipboard program can read the entire selection and still fail.
+        executable(self.cwd / "xsel", "cat > selection.txt\nexit 1")
+        self.env["PATH"] = str(self.cwd) + os.pathsep + self.env["PATH"]
+        editor = self.edit("first\nsecond\n")
+        editor.press("X", HOME, SHIFT_DOWN, SELECT_RIGHT, ctrl("x"))
+        self.assertEqual((self.cwd / "selection.txt").read_bytes(), b"Xfirst\nsecond")
+        self.assertIn("Copy failed", editor.message)
+        self.assertEqual(editor.lines[:2], ["Xfirst", "second"])
+        self.assertIn("(modified)", editor.status)
+        editor.quit(ctrl("p"))
 
     def long_document(self, clipboard=False):
         # Short lines keep the fixture small while exercising the
@@ -96,8 +111,10 @@ class KnownBugTests(ProjectTest):
         editor.press("% draft")
         before = editor.lines[0]
         editor.press(ctrl(key))
-        if "Save as" in editor.message:
-            editor.press("\x1b")
+        self.assertIn("Save", editor.message)
+        self.assertIn("Ctrl-S", editor.message)
+        self.assertIn("Ctrl-" + key.upper(), editor.message)
+        self.assertFalse((self.cwd / "viewer.args").exists())
         self.assertEqual(editor.lines[0], before)
         self.assertIn("(modified)", editor.status)
         editor.quit(ctrl("p"))
@@ -112,32 +129,74 @@ class KnownBugTests(ProjectTest):
     def test_05_compile_before_first_save(self):
         self.check_unnamed_shortcut("e")
 
-    @known_bug
     def test_06_escape_cancels_figure_prompt(self):
         editor = self.edit("Draft\n")
         editor.press(ctrl("k"))
         self.assertIn("Name of figure", editor.message)
-        editor.press("\x1b")
+        editor.press("partial", "\x1b")
+        self.assertIn("cancelled", editor.message)
         self.assertEqual(editor.lines[0], "Draft")
+        self.assertEqual(editor.cursor, (1, 1))
         self.assertNotIn("(modified)", editor.status)
         self.assertFalse((self.cwd / "inkscape.args").exists())
         editor.quit()
 
-    @known_bug
-    def test_07_removing_invalid_figure_allows_later_save(self):
-        # Put the reference in a comment so TeX needs no SVG package.
+    def test_07_invalid_name_never_queues_a_figure_or_blocks_saving(self):
         editor = self.edit(article("Draft\n% "))
         editor.press(DOWN, DOWN, DOWN, END, ctrl("k"), "plot\r")
-        (self.cwd / "plot.svg").write_bytes(b"<svg/>")
-        # Accept a fix that rejects the extensionless name up front too.
-        if "Name of figure" in editor.message:
-            editor.press("\x1b")
-        elif r"\includesvg" in editor.lines[3]:
-            editor.press(ctrl("s"), SELECT_LEFT, ctrl("h"))
+        self.assertIn(".svg", editor.message)
+        self.assertFalse((self.cwd / "inkscape.args").exists())
         self.assertEqual(editor.lines[3], "% ")
-        editor.press("corrected", ctrl("s"))
+        self.assertNotIn("(modified)", editor.status)
+        editor.press("\x1b", "corrected", ctrl("s"))
         self.assertEqual(self.saved_source(), article("Draft\n% corrected").encode())
         self.assertNotIn("(modified)", editor.status)
+        editor.quit()
+
+    def test_07_explains_invalid_names_before_starting_inkscape(self):
+        editor = self.edit("Draft\n")
+        for name, hint in [
+                ("", "name"), (".svg", "name"), ("plot.pdf", ".svg"),
+                ("sub/plot.svg", "path"), ("sub\\plot.svg", "path"),
+                ("-plot.svg", "start"), ("bad;name.svg", "letters"),
+                ("x" * 252 + ".svg", "255")]:
+            with self.subTest(name=name):
+                editor.press(ctrl("k"), name, "\r")
+                self.assertIn(hint, editor.message.lower())
+                self.assertFalse((self.cwd / "inkscape.args").exists())
+                editor.press("\x1b")
+                self.assertEqual(editor.lines[0], "Draft")
+                self.assertNotIn("(modified)", editor.status)
+        editor.quit()
+
+    def test_07_correct_name_in_prompt_then_embed_svg(self):
+        # A comment lets us check the archive without an Inkscape installation.
+        editor = self.edit(article("Draft\n% "))
+        editor.press(DOWN, DOWN, DOWN, END, ctrl("k"), "Plot 1_v-2\r")
+        self.assertIn(".svg", editor.message)
+        editor.press(".SvG\r")
+        name = "Plot 1_v-2.svg"
+        create, opened = (self.cwd / "inkscape.args").read_text().splitlines()
+        self.assertIn("export-filename:" + name + ";export-do", create)
+        self.assertEqual(opened, name)
+        self.assertEqual(editor.lines[3], r"% \includesvg{Plot 1_v-2.svg}")
+        editor.press(ctrl("s"))
+        editor.quit()
+        with ZipFile(self.cwd / "note.pdf") as archive:
+            self.assertEqual(archive.read(name), b"<svg/>")
+            self.assertEqual(archive.read("figurenames.dat"), (name + "\n").encode())
+
+    def test_07_failed_export_never_inserts_or_queues_an_svg(self):
+        executable(self.cwd / "inkscape", "exit 0")  # No file produced.
+        self.env["PATH"] = str(self.cwd) + os.pathsep + self.env["PATH"]
+        editor = self.edit(article("Draft"))
+        editor.press(DOWN, DOWN, END, ctrl("k"), "plot.svg\r")
+        self.assertIn("could not create", editor.message)
+        self.assertEqual(editor.lines[2], "Draft")
+        self.assertNotIn("(modified)", editor.status)
+        editor.press(" revised", ctrl("s"))
+        editor.quit()
+        self.assertEqual(self.saved_source(), article("Draft revised").encode())
 
     @staticmethod
     def clipboard_block():
@@ -162,7 +221,6 @@ class KnownBugTests(ProjectTest):
         editor.quit(ctrl("p"))
         self.assertEqual(self.saved_source(), article(block + block + "Body").encode())
 
-    @known_bug
     def test_11_pasted_tab_does_not_trigger_autocomplete(self):
         expression = "\\frac\t{1}{2}"
         editor = self.edit(article("$$"), clipboard=expression)
@@ -170,6 +228,27 @@ class KnownBugTests(ProjectTest):
         editor.quit(ctrl("p"))
         # Tabs and spaces look identical on screen. Check the stored bytes.
         self.assertEqual(self.saved_source(), article("$" + expression + "$").encode())
+
+    def test_11_pasting_tabs_clears_a_pending_completion(self):
+        editor = self.edit(article("Draft % "), clipboard="\t\t")
+        editor.press(DOWN, DOWN, END, r"\xr", ctrl("v"), "\t", "name", ctrl("s"))
+        editor.quit(ctrl("p"))
+        self.assertEqual(self.saved_source(), article("Draft % \\xr\t\t\tname").encode())
+
+    def test_11_manual_tab_after_pasted_prefix_still_completes(self):
+        editor = self.edit("\n", clipboard=r"\xr")
+        editor.press(ctrl("v"))
+        self.assertEqual(editor.lines[0], r"\xr")
+        editor.press("\t", "f")
+        self.assertEqual(editor.lines[0], r"\xrightarrow{f}")
+        editor.quit(ctrl("p"))
+
+    def test_11_copy_paste_preserves_the_original_tab_byte(self):
+        editor = self.edit(article("A\tB\nC"), clipboard=True)
+        editor.press(DOWN, DOWN, END, SHIFT_LEFT, SHIFT_LEFT, SHIFT_LEFT, ctrl("c"))
+        editor.press(DOWN, END, ctrl("v"), ctrl("s"))
+        editor.quit(ctrl("p"))
+        self.assertEqual(self.saved_source(), article("A\tB\nCA\tB").encode())
 
     @known_bug
     def test_12_renaming_outer_environment_preserves_inner_pair(self):
