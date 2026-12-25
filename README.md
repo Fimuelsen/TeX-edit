@@ -40,8 +40,8 @@ TeX-edit-make filename.pdf
 - Ctrl-Shift-Rightarrow = Highlight text until next space on right or end of line
 - Ctrl-Shift-Leftarrow = Highlight text until next space on left or start of line
 
-- Ctrl-Rightarrow = Move right until next space or end of line
-- Ctrl-Leftarrow = Move left until next space or start of line
+- Ctrl-Rightarrow = Move one character right, skip any spaces, then move to the end of the word.
+- Ctrl-Leftarrow = Move one character left, skip any spaces, then move to the start of the word.
 - Ctrl-Uparrow = Interchange current line with the line above
 - Ctrl-Downarrow = Interchange current line with the line below
 
@@ -51,6 +51,21 @@ TeX-edit-make filename.pdf
 - END  = Move to end of line
 
 - TAB = Autocomplete if possible, else puts a tab. Per default a TAB takes up 1 whitespace.
+
+### Word navigation
+The first step matters when the cursor is one character from a word boundary.
+In these examples, `|` marks the cursor.
+
+| Shortcut | Before | After |
+| --- | --- | --- |
+| Ctrl+Right | `o\|ne two` | `one\| two` |
+| Ctrl+Right | `on\|e two` | `one two\|` |
+| Ctrl+Left | `one tw\|o` | `one \|two` |
+| Ctrl+Left | `one t\|wo` | `\|one two` |
+
+Both shortcuts skip runs of spaces. At the end of a line, Ctrl+Right can
+continue onto the next line. At the start of a line, Ctrl+Left can continue
+onto the previous line.
 
 ## Features
 TeX-edit comes with autocomplete and syntax highlighting to speed up your typesetting and 
@@ -108,6 +123,21 @@ the terminal tests or just the document tests, use
 python3 -B -m unittest -v tests.test_editor
 python3 -B -m unittest -v tests.test_documents
 ```
+
+### Reproducing open bugs
+
+`make test` also runs `tests/test_known_bugs.py`. Each test checks the intended
+behaviour and includes the bug report ID in its name. The `@known_bug` marker
+reports an open issue as an expected failure. An unexpected success fails the
+suite so you can remove the marker and keep the test when you fix the bug.
+
+To see all failures and tracebacks for these cases, run
+
+```sh
+TEX_EDIT_STRICT=1 python3 -B -m unittest -v tests.test_known_bugs
+```
+
+### Test environment
 
 The Python 3.8+ standard library drives the compiled editor through a
 pseudo-terminal. Tests send key sequences and check the screen, cursor, status

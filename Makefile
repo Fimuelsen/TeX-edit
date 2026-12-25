@@ -1,5 +1,5 @@
 CC = gcc
-TeX-edit: TeX-editor.cpp
+TeX-edit: TeX-editor.cpp x11paste.c
 	$(CC) TeX-editor.cpp -o TeX-edit -Wall -Wextra -pedantic -lX11
 
 .PHONY: test

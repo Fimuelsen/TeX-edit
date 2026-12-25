@@ -1,23 +1,13 @@
 #!/bin/bash
-if command -v make >/dev/null 2>&1 ; then
-    echo "make found"
-else
-    echo "make not found. It can be installed with: \n sudo apt install make"
-    exit
-fi
-if command -v gcc >/dev/null 2>&1 ; then
-    echo "gcc found"
-    exit
-else
-    echo "gcc not found. It can be installed with: \n sudo apt install make"
-    exit
-fi
-if command -v g++ >/dev/null 2>&1 ; then
-    echo "g++ found"
-else
-    echo "g++ not found. It can be installed with: \n sudo apt install make"
-    exit
-fi
+set -e
+
+for tool in make gcc g++; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "$tool not found. Run sudo apt install $tool" >&2
+        exit 1
+    fi
+    echo "$tool found"
+done
 
 make
 cp TeX-edit /usr/local/bin/
@@ -28,7 +18,7 @@ cp tools/TeX-edit-extractPDF /usr/local/bin/
 chmod a+x /usr/local/bin/TeX-edit-extractPDF
 cp tools/TeX-edit-make /usr/local/bin/
 chmod a+x /usr/local/bin/TeX-edit-make
-mkdir /usr/local/src/TeX-edit
+mkdir -p /usr/local/src/TeX-edit
 cp tools/template.pdf /usr/local/src/TeX-edit/
 cp -r polyglot /usr/local/src/TeX-edit/
 chmod a+x /usr/local/src/TeX-edit/polyglot/truepolyglot

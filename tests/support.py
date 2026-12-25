@@ -144,7 +144,9 @@ class Editor:
                     raise
                 chunk = b""
             if not chunk:
-                raise AssertionError(f"Editor exited before redraw: {output[-400:]!r}")
+                status = self.process.wait(timeout=5)
+                raise AssertionError(
+                    f"Editor exited before redraw (status {status}): {output[-400:]!r}")
             output.extend(chunk)
 
         screen = output.decode(errors="replace").rsplit("\x1b[H", 1)[-1]
