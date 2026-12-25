@@ -1344,69 +1344,49 @@ void editorSetStatusMessage(const char *fmt, ...) {
 
 /*** input ***/
 
-void editorPaste(){
+void editorPaste() {
   display = XOpenDisplay(0);
+  if (!display) {
+    editorSetStatusMessage("Cannot open X display.");
+    return;
+  }
   int N = DefaultScreen(display);
   window = XCreateSimpleWindow(display, RootWindow(display, N), 0, 0, 1, 1, 0,
     BlackPixel(display, N), WhitePixel(display, N)
   );
-  char* c = XPaste();
-  int i = 0;
-  while (c[i] != '\0') {
-    editorProcessKeypress(c[i]);
-    i++;
+  char *text = XPaste();
+  XCloseDisplay(display);
+  if (!text) {
+    editorSetStatusMessage("Nothing to paste.");
+    return;
   }
-  //printf("%s\n", XPaste());
+
+  // The Enter key sends CR. Treat LF, CRLF and CR as one Enter each.
+  for (const char *p = text; *p; ++p) {
+    if (*p == '\r' && p[1] == '\n') ++p;
+    editorProcessKeypress(*p == '\n' ? '\r' : *p);
+  }
+  free(text);
 }
 
-void editorCopy(char* chars) {
-  int count = 0;
-  int size = strlen(chars);
-  for (int i = 0; i < size; i++) {
-    if (chars[i] == '\\') {
-      count++;
-    }
-    if (chars[i] == 39) {
-      count = count + 4;
-    }
+void editorCopy(const char *chars) {
+  FILE *clipboard = popen("xsel --clipboard --input", "w");
+  if (!clipboard) {
+    editorSetStatusMessage("Copy failed.");
+    return;
   }
-  char* temp = (char*)malloc(sizeof(char) * (size + count + 2));
-  int j = 0;
-  for (int i = 0; i < size; i++) {
-    temp[i + j] = chars[i];
-    if (chars[i] == '\\') {
-      j++;
-      temp[i + j] = chars[i];
-    }
-    if (chars[i] == 39) {
-      j++;
-      temp[i + j] = '"';
-      j++;
-      temp[i + j] = 39;
-      j++;
-      temp[i + j] = '"';
-      j++;
-      temp[i + j] = 39;
-    }
-  }
-  temp[size+count] = '\0';
 
-  char* command = (char*)malloc(sizeof(char) * (strlen(temp) + 35));
-  strcpy(command, "echo '");
-  strcat(command, temp);
-  strcat(command, "' | xsel --clipboard --input");
-  if (system(NULL)) {
-    int k = system(command);
-    if (k == 0) {
-      editorSetStatusMessage("Copy succesfull.");
-    }
-  } else {
-    editorSetStatusMessage("I/O error occured.");
+  // Write only the selection. Shell echo would append an unwanted newline.
+  // Selections use CR internally, while X11 text uses LF.
+  for (const char *p = chars; *p; ++p) {
+    if (fputc(*p == '\r' ? '\n' : *p, clipboard) == EOF) break;
   }
-  /*
-  free(temp);
-  free(command);*/
-  return;
+  bool written = !ferror(clipboard) && fflush(clipboard) == 0;
+  if (pclose(clipboard) == 0 && written) {
+    editorSetStatusMessage("Copy successful.");
+  } else {
+    editorSetStatusMessage("Copy failed.");
+  }
 }
 
 char *editorPrompt(char *prompt) {
@@ -1773,7 +1753,6 @@ void editorProcessKeypress(int c) {
       break;
 
     case CTRL_KEY('J'):
-      /* Leave empty since Ctrl-J is sometimes pasted in on Ctrl-C Ctrl-V*/
       break;
 
     case CTRL_KEY('K'):

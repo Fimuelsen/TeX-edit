@@ -134,6 +134,29 @@ class EditorTests(ProjectTest):
         self.assertEqual(editor.lines[0], "ahi")
         self.assertEqual(editor.cursor, (1, 2))
 
+    def test_paste_from_external_clipboard_keeps_line_feed_after_backslash(self):
+        first = "This is some code, \\"
+        second = "this is some more code."
+        editor = self.edit("\n", clipboard=first + "\n" + second)
+        editor.press(ctrl("v"))
+        self.assertEqual(editor.lines[:2], [first, second])
+        self.assertEqual(editor.cursor, (2, len(second) + 1))
+        editor.quit(ctrl("p"))
+
+    def test_paste_mixed_line_endings_keeps_blank_and_trailing_lines(self):
+        editor = self.edit("[]\n", clipboard="one\r\n\r\ntwo\rthree\n")
+        editor.press(RIGHT, ctrl("v"))
+        self.assertEqual(editor.lines[:5], ["[one", "", "two", "three", "]"])
+        self.assertEqual(editor.cursor, (5, 1))
+        editor.quit(ctrl("p"))
+
+    def test_multiline_copy_paste_adds_no_extra_newline(self):
+        editor = self.edit("one\ntwo\n>\n", clipboard=True)
+        editor.press(SHIFT_DOWN, SELECT_RIGHT, ctrl("c"), DOWN, END, ctrl("v"))
+        self.assertEqual(editor.lines[:4], ["one", "two", ">one", "two"])
+        self.assertEqual(editor.cursor, (4, 4))
+        editor.quit(ctrl("p"))
+
     def test_clipboard_copy_cut_paste_in_private_x_server(self):
         editor = self.edit("don't \\alpha\n", clipboard=True)
         editor.press(ctrl("c"))

@@ -91,6 +91,12 @@ exec "$REAL_PDFLATEX" -no-shell-escape -interaction=nonstopmode "$@" </dev/null'
 
     def open_editor(self, *args, clipboard=False):
         cmd = [str(self.bin / "TeX-edit"), *args]
+        if isinstance(clipboard, str):
+            # Seed X11 from a separate process, preserving the exact line endings.
+            (self.cwd / "clipboard.txt").write_bytes(clipboard.encode())
+            cmd = ["sh", "-c", 'xsel --clipboard --input < clipboard.txt && exec "$@"',
+                   "sh", *cmd]
+            clipboard = True
         if clipboard:
             cmd = ["xvfb-run", "-a", *cmd]
         editor = Editor(cmd, self.cwd, self.env)

@@ -30,8 +30,8 @@ TeX-edit-make filename.pdf
 - Ctrl-O = Open PDF file with default (PDF) viewer 
 - Ctrl-K = Create new SVG file and open it in Inkscape.
 
-- Ctrl-C = Copy highlighted test to clipboard
-- Ctrl-V = Paste text from clipboard
+- Ctrl-C = Copy the selection to the clipboard without adding a trailing newline.
+- Ctrl-V = Paste clipboard text, preserving line breaks (LF, CRLF or CR) and blank lines.
 - Ctrl-X = Cut highlighted text to the clipboard. With no selection, leave the document and clipboard unchanged.
 - Shift-Rightarrow = Highlight text one character to the right
 - Shift-Leftarrow = Highlight text one character to the left
@@ -111,7 +111,7 @@ python3 -B -m unittest -v tests.test_documents
 
 The Python 3.8+ standard library drives the compiled editor through a
 pseudo-terminal. Tests send key sequences and check the screen, cursor, status
-messages and saved files. The clipboard test runs under a private Xvfb display.
+messages and saved files. The clipboard tests use private Xvfb displays.
 The tests record calls to Inkscape and the PDF viewer without opening windows.
 
 Each test runs in a temporary directory. The test build redirects the hard-coded
