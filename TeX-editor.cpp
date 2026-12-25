@@ -547,7 +547,7 @@ int is_bracket(int c) {
     return strchr("[]{}&", c) != NULL;
 }
 
-void editorUpdateSyntax(erow *row) {
+static void highlightRow(erow *row) {
   row->hl = (unsigned char*)realloc(row->hl, row->rsize);
   memset(row->hl, HL_NORMAL, row->rsize);
 
@@ -727,12 +727,20 @@ void editorUpdateSyntax(erow *row) {
     i++;
   }
 
-  // Each inactive mode contributes 1. An edit to a delimiter can change
-  // the highlighting of every following line, so rescan from here to EOF.
+  // Each inactive mode contributes 1 to the state carried to the next row.
   row->hl_multiline_math = (6 * in_displaymode + 1)* (4 * in_mathmode + 1)
                             * (1 * in_align + 1) * (2 * in_align_star + 1);
-  if (row->idx + 1 < E.numrows) {
-    editorUpdateSyntax(&E.row[row->idx + 1]);
+}
+
+// A delimiter can change every following line. Walk forward without
+// growing the call stack. Once the outgoing state is unchanged, the next
+// row has the same input as before and its highlighting is still valid.
+static void editorUpdateSyntax(int start) {
+  for (int i = start; i < E.numrows; ++i) {
+    erow *row = &E.row[i];
+    int previous = row->hl_multiline_math;
+    highlightRow(row);
+    if (row->hl_multiline_math == previous) break;
   }
 }
 
@@ -782,7 +790,7 @@ void editorUpdateRow(erow *row) {
   row->render[idx] = '\0';
   row->rsize = idx;
 
-  editorUpdateSyntax(row);
+  editorUpdateSyntax(row->idx);
 }
 
 // Moving rows changes their indices. Keep idx in sync with the array so
@@ -804,10 +812,9 @@ void editorInsertRow(int at, char *s, size_t len) {
   E.row[at].rsize = 0;
   E.row[at].render = NULL;
   E.row[at].hl = NULL;
-  E.row[at].hl_multiline_math = 0;
-  editorUpdateRow(&E.row[at]);
-
+  E.row[at].hl_multiline_math = 0;  // A new row has no cached state.
   E.numrows++;
+  editorUpdateRow(&E.row[at]);
   E.dirty++;
 }
 
@@ -823,9 +830,7 @@ void editorDelRow(int at) {
   memmove(&E.row[at], &E.row[at + 1], sizeof(erow) * (E.numrows - at - 1));
   for (int j = at; j < E.numrows - 1; j++) E.row[j].idx--;
   E.numrows--;
-  if (at < E.numrows) {
-    editorUpdateSyntax(&E.row[at]);
-  }
+  editorUpdateSyntax(at);
   E.dirty++;
 }
 

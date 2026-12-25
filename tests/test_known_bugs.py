@@ -1,6 +1,7 @@
 """Reproduce open issues in disposable documents using the real editor."""
 
 import os
+import resource
 import shutil
 import unittest
 from zipfile import ZipFile
@@ -51,27 +52,43 @@ class KnownBugTests(ProjectTest):
         self.assertNotIn("(modified)", editor.status)
 
     def long_document(self, clipboard=False):
-        # Short comment lines keep the fixture small while exercising the
+        # Short lines keep the fixture small while exercising the
         # same number of following rows as the original large document.
-        source = article("Body" + "\n%" * 200_000)
+        source = article("Body" + "\nx" * 200_000)
         editor = self.edit(source, clipboard=clipboard)
         editor.press(DOWN, DOWN)
         self.assertIn("3/200004", editor.status)
         self.assertEqual(editor.lines[2], "Body")
         return editor
 
-    @known_bug
     def test_04_typing_near_top_of_long_document(self):
         editor = self.long_document()
         editor.press("X")
         self.assertEqual(editor.lines[2], "XBody")
         editor.quit(ctrl("p"))
 
-    @known_bug
     def test_04_short_paste_near_top_of_long_document(self):
         editor = self.long_document(clipboard="A short line.")
         editor.press(ctrl("v"))
         self.assertEqual(editor.lines[2], "A short line.Body")
+        editor.quit(ctrl("p"))
+
+    def test_04_math_delimiter_can_change_every_following_line(self):
+        editor = self.long_document()
+        # A generous runner stack can hide recursion. Limit only the editor
+        # child in this test, leaving the test runner and shell unchanged.
+        if hasattr(resource, "prlimit"):
+            pid = editor.process.pid
+            soft, hard = resource.prlimit(pid, resource.RLIMIT_STACK)
+            limit = 8 * 1024 * 1024
+            if soft == resource.RLIM_INFINITY or soft > limit:
+                resource.prlimit(pid, resource.RLIMIT_STACK, (limit, hard))
+
+        # Unlike a plain letter, an unmatched dollar changes math mode to EOF.
+        editor.press("$")
+        self.assertIn("\x1b[32mx", editor.raw[3])
+        editor.press(ctrl("h"))
+        self.assertNotIn("\x1b[32m", editor.raw[3])
         editor.quit(ctrl("p"))
 
     def check_unnamed_shortcut(self, key):
