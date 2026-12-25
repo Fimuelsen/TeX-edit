@@ -1,4 +1,8 @@
 #!/bin/bash
+# Package an existing main.pdf and its source without running pdfLaTeX.
+# Both packaging paths remove the input files after invoking the merger,
+# even if it fails. Run this command on working copies.
+
 prompt_confirm() {
   while true; do
     read -r -n 1 -p "${1:-Continue?} [y/n]: " REPLY
@@ -10,6 +14,8 @@ prompt_confirm() {
   done  
 }
 
+# The -o and -s options each take the destination as their argument.
+# Silent mode packages immediately. Override mode skips the prompts below.
 while getopts ho:s: flag
 do
     case "${flag}" in
@@ -70,6 +76,7 @@ if ! test -a figurenames.dat; then
 	echo "Warning: The file figurenames.dat is recommended to be in the working directoy." 
 fi
 
+# Keep the files at the ZIP root so the editor can request main.tex by name.
 zip -j main.zip main.tex main.aux main.log figurenames.dat
 
 python3 /usr/local/src/TeX-edit/polyglot/truepolyglot pdfzip --pdffile main.pdf --zipfile main.zip $FILENAME

@@ -6,6 +6,8 @@ mode=compile
 if [[ $1 == --save || $1 == --new ]]; then
     mode=$1
     shift
+    # Keep the editor's log stream on descriptor 3. Send routine output
+    # to stderr so progress messages never become part of the TeX log.
     exec 3>&1 1>&2
 fi
 target=$1
@@ -22,6 +24,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Both --save and a standalone recompile need the existing archive.
+# With --save, the editor then supplies a replacement main.tex on stdin.
 if [[ $mode != --new ]]; then
     unzip -qo "$target" -d "$work"
     # Retain the last PDF if TeX cannot render the edited source.
@@ -30,7 +34,8 @@ fi
 touch "$work/figurenames.dat"
 if [[ $mode != compile ]]; then
     cat > "$work/main.tex"
-    # Ctrl-K creates new figures in the editor's current directory.
+    # After shift, $2 holds all pending Ctrl-K filenames, one per line.
+    # Read each literally so spaces and backslashes survive the transfer.
     while IFS= read -r figure; do
         [[ -n $figure ]] || continue
         [[ $figure != */* && $figure == *.[sS][vV][gG] ]] || exit 1
@@ -52,9 +57,13 @@ if [[ $mode != compile ]]; then cat "$work/main.log" >&3; fi
     shopt -s nullglob globstar dotglob
     files=(main.tex main.log figurenames.dat)
     if [[ -f main.aux ]]; then files+=(main.aux); fi
+    # zip updates an existing archive in place. Start fresh so obsolete
+    # entries cannot survive from an extracted main.zip.
     rm -f main.zip
     zip -q -MM main.zip "${files[@]}" ./**/*.[sS][vV][gG]
 )
+# Build beside the target so the final rename stays on one filesystem.
+# If merging fails, the EXIT trap removes the partial output.
 output=$(mktemp -- "$target.XXXXXX")
 python3 /usr/local/src/TeX-edit/polyglot/truepolyglot pdfzip --pdffile "$work/main.pdf" --zipfile "$work/main.zip" "$output"
 if [[ -f $target ]]; then chmod --reference="$target" "$output"; fi

@@ -1,8 +1,10 @@
-/*** includes ***/
+/*
+ * TeX-edit opens a PDF as a ZIP archive and edits its main.tex in memory.
+ * The main loop reads a key, updates the document and redraws the terminal.
+ * On Ctrl-S, TeX-edit-compile builds a new PDF with the edited source inside.
+ */
 
-/*#define _DEFAULT_SOURCE
-#define _BSD_SOURCE
-#define _GNU_SOURCE*/
+/*** includes ***/
 
 #include <ctype.h>
 #include <errno.h>
@@ -19,7 +21,7 @@
 #include <unistd.h>
 #include <signal.h>
 
-/* CLIPBOARD */
+// The X11 paste helper shares its display and window with editorPaste().
 #include "x11paste.c"
 
 /*** defines ***/
@@ -27,8 +29,11 @@
 #define TEX_EDITOR_VERSION "0.0.1"
 #define TEX_TAB_STOP 1
 
+// The low five bits of an ASCII letter give its control code (Ctrl-J is LF).
 #define CTRL_KEY(k) ((k) & 0x1f)
 
+// Single bytes keep their terminal values. Codes from 1000 up represent
+// multi-byte escape sequences decoded by editorReadKey().
 enum editorKey {
   BACKSPACE = 127,
   ARROW_LEFT = 1000,
@@ -64,36 +69,40 @@ enum editorHighlight {
 
 /*** data ***/
 
+// Each row owns the source bytes for one line, excluding its line ending.
+// editorUpdateRow() expands tabs into render and assigns a syntax category
+// in hl to each rendered position. Saving always uses the original chars.
 typedef struct erow {
   int idx;
-  int size;
-  int rsize;
+  int size;   // Source length in bytes.
+  int rsize;  // Length after tab expansion.
   char *chars;
   char *render;
   unsigned char *hl;
-  int hl_multiline_math;
+  int hl_multiline_math;  // Open math modes inherited by the next row.
 } erow;
 
 struct snipp {
   char ** search_words;
   char ** output_words;
   int canAutoComplete;
-  int idword;
-  int idchr;
+  int idword;  // Index of the first matching command in both tables.
+  int idchr;   // Number of command bytes already typed after the backslash.
   int number_of_words;
 };
 
 struct editorConfig {
-  int cx, cy;
-  int rx;
-  int rowoff;
-  int coloff;
-  int screenrows;
+  // Positions are zero-based. cy == numrows is the empty line past EOF.
+  int cx, cy;  // Byte offset within the source line and its row index.
+  int rx;      // Cursor column after tab expansion.
+  int rowoff;  // First visible document row.
+  int coloff;  // First visible rendered column.
+  int screenrows;  // Text area, excluding the status and message bars.
   int screencols;
   int numrows;
   erow *row;
-  int dirty;
-  char *filename;
+  int dirty;       // Nonzero after edits. Loading or saving resets it.
+  char *filename;  // Path to the combined PDF, or NULL until the first save.
   char statusmsg[80];
   time_t statusmsg_time;
   struct termios orig_termios;
@@ -101,12 +110,16 @@ struct editorConfig {
 
 struct editorConfig E;
 
+// H holds the active selection. Only copy and cut publish it to X11.
+// chars stays in reading order, with CR for each selected line break.
+// hx and hy track positions in the order the selection grew, so reversing
+// direction drops the most recently highlighted position from the display.
 struct highlightClipBoard {
   char* chars;
-  int size;
+  int size;  // Includes the terminating NUL. An empty selection has size 1.
   int* hx;
   int* hy;
-  int dir;
+  int dir;   // Positive to the left of the anchor, negative to the right.
 };
 
 struct highlightClipBoard H;
@@ -143,11 +156,14 @@ void enableRawMode() {
   }
   atexit(disableRawMode);
 
+  // Let the editor handle shortcuts such as Ctrl-C and Ctrl-S itself.
   struct termios raw = E.orig_termios;
   raw.c_iflag &= ~(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
   raw.c_oflag &= ~(OPOST);
   raw.c_cflag |= (CS8);
   raw.c_lflag &= ~(ECHO | ICANON | IEXTEN | ISIG);
+  // A read times out after 0.1 seconds. editorReadKey retries the first
+  // byte, but a timeout after ESC lets a lone Escape cancel a prompt.
   raw.c_cc[VMIN] = 0;
   raw.c_cc[VTIME] = 1;
 
@@ -172,6 +188,8 @@ int editorReadKey() {
     if (seq[0] == '[') {
       if (seq[1] >= '0' && seq[1] <= '9') {
         if (read(STDIN_FILENO, &seq[2], 1) != 1) return '\x1b';
+        // In sequences like ESC [ 1 ; 5 C, the modifier precedes the
+        // direction letter. 2 means Shift, 5 means Ctrl and 6 means both.
         if (seq[2] == ';') {
           if (read(STDIN_FILENO, &seq[3], 1) != 1) return '\x1b';
           if (seq[3] == '5') {
@@ -247,7 +265,7 @@ int getWindowSize(int *rows, int *cols) {
   }
 }
 
-/*** highlightClipBoard ***/
+/*** text selection ***/
 
 void highlightInsertCharFront(char c) {
   if (H.size < 0 || H.dir < 0) {
@@ -272,15 +290,12 @@ void highlightInsertCharFront(char c) {
 
 void highlightRemoveCharFromFront() {
   memmove(&H.chars[0], &H.chars[1], H.size);
-  //H.chars = (char*)realloc(H.chars, sizeof(char) * (H.size - 1));
-  //memmove(&H.hx[0], &H.hx[1], sizeof(int)*H.size);
   H.size -= 1;
   H.dir -= 1;
 }
 
 void highlightRemoveCharFromBack() {
   H.chars[H.size-2] = '\0';
-  //H.chars = (char*)realloc(H.chars, sizeof(char) * (H.size - 1));
   H.size -= 1;
   H.dir++;
 }
@@ -326,7 +341,12 @@ int highlightMark(int ry, int rx){
   return 0;
 }
 
-/*** snippets and auto-complete***/
+/*** snippets and auto-complete ***/
+
+// Add each name and expansion at the same index and update number_of_words.
+// Order matters because detectSnippet takes the first prefix match.
+// Each output is a sequence of keystrokes. For example, "frac{}{}\x12\x12\x12"
+// types both arguments and moves left three times (Ctrl-R) into the numerator.
 
 char * key_commands_search_words[] = {(char*)"Delta", (char*)"Gamma", (char*)"Lambda", (char*)"Omega", (char*)"Phi", (char*)"Pi", (char*)"Psi", (char*)"Sigma", (char*)"Theta", (char*)"Upsilon", (char*)"Xi", (char*)"alpha", (char*)"bar", (char*)"begin", (char*)"beta", (char*)"bigbreak", (char*)"bigcap", (char*)"bigcup", (char*)"bigsqcup", (char*)"cap", (char*)"cdot", (char*)"chi", (char*)"cos", (char*)"cup", (char*)"ddot", (char*)"delta", (char*)"dot", (char*)"emptyset", (char*)"end", (char*)"eta", (char*)"exists", (char*)"forall", (char*)"frac", (char*)"gamma", (char*)"geq", (char*)"hat", (char*)"iiiint", (char*)"iiint", (char*)"iint", (char*)"infty", (char*)"int", (char*)"iota", (char*)"kappa", (char*)"lambda", (char*)"land", (char*)"langle", (char*)"left", (char*)"leq", (char*)"lim", (char*)"limits", (char*)"lor", (char*)"mathbb", (char*)"mathcal", (char*)"mathnormal", (char*)"mathrm", (char*)"mp", (char*)"mu", (char*)"noindent", (char*)"not", (char*)"nu", (char*)"omega", (char*)"overline", (char*)"phi", (char*)"pi", (char*)"pm", (char*)"prod", (char*)"psi", (char*)"quad", (char*)"rangle", (char*)"rho", (char*)"right", (char*)"setminus", (char*)"sigma", (char*)"sin", (char*)"sqcup", (char*)"subseteq", (char*)"subsetneq", (char*)"sum", (char*)"supseteq", (char*)"supsetneq", (char*)"tau", (char*)"text", (char*)"textbf", (char*)"textit", (char*)"theta", (char*)"tilde", (char*)"times", (char*)"upsilon", (char*)"varepsilon", (char*)"varphi", (char*)"vec", (char*)"xi", (char*)"zeta", (char*)"in", (char*)"to", (char*)"iff", (char*)"ldots", (char*)"section", (char*)"documentclass", (char*)"usepackage", (char*)"newtheorem", (char*)"pagestyle", (char*)"fancyhf", (char*)"rhead", (char*)"lhead", (char*)"rfoot", (char*)"today", (char*)"thepage", (char*)"theoremstyle", (char*)"unlhd", (char*)"cong", (char*)"circ", (char*)"mapsto", (char*)"vline", (char*)"item", (char*)"sup", (char*)"inf", (char*)"widehat", (char*)"widetilde", (char*)",", (char*)"xrightarrow", (char*)"oplus", (char*)"otimes", (char*)"bigoplus", (char*)"bigotimes", (char*)"bigwedge", (char*)"arrow", (char*)"sim", (char*)"simeq", (char*)"choose", (char*)"title", (char*)"author", (char*)"maketitle", (char*)"geometry",  (char*)"bibitem",  (char*)"cdots",  (char*)"dots",  (char*)"bullet",  (char*)"subsection",  (char*)"wedge",  (char*)"partial",  (char*)"mathfrak",  (char*)"nabla", (char*)"label", (char*)"ref", (char*)"cite", (char*)"sqrt", (char*)"newenvironment", (char*)"renewcommand", (char*)"innerexercise", (char*)"theinnerexercise", (char*)"endinnerexercise", (char*)"log", (char*)"equiv", NULL };
 
@@ -351,8 +371,8 @@ int is_end_of_word(int c){
   return isspace(c) || c == '\0' || strchr("\\_.,()+-/*=^|~%<>[]:;!$&{}/?", c) != NULL;
 }
 
-/* to be called after we press tab,
-if there is a word to be autocompleted */
+// Work from a copy of the match. Each simulated keystroke can run
+// detectSnippet again and change the global match while we expand it.
 void autoComplete(snipp snippet){
   for (size_t i = snippet.idchr; i < strlen(snippet.output_words[snippet.idword]); i++) {
     editorProcessKeypress(snippet.output_words[snippet.idword][i]);
@@ -362,8 +382,8 @@ void autoComplete(snipp snippet){
 }
 
 void detectSnippet(erow* row){
-//  erow row = E.row[E.cy];
   key_commands.canAutoComplete = 0;
+  // Expire the previous suggestion immediately using the message bar timeout.
   E.statusmsg_time = time(NULL) - 5;
   if (E.cx == 0) {
     return;
@@ -381,7 +401,8 @@ void detectSnippet(erow* row){
     }
   }
 
-  /* check if the word can be autocompleted*/
+  // Offer completion at a word boundary after a backslash and at least
+  // two command characters. The backslash is already in the document.
   if (row->render[i] == '\\' && len_of_word > 1 && (is_end_of_word(row->render[E.cx]) || E.cx == row->size)) {
     int found_word = 0;
     int j = 0;
@@ -400,16 +421,15 @@ void detectSnippet(erow* row){
       key_commands.canAutoComplete = 1;
       key_commands.idword = j-1;
       key_commands.idchr = len_of_word;
-      /*for (int k = 0; k < len_of_word; k++) {
-        row->hl[i+k] = HL_MATH;
-      }*/
     }
   }
 }
 
-/* Duplicates actions from \begin{} to \end{}*/
+// The \be expansion creates a pair of empty environment names. When an
+// edit leaves the cursor just before the closing brace of \begin{...},
+// mirror it in the first \end{ found from this row onward. The search
+// assumes there are no nested environments between the two commands.
 void duplicateChar(int c, void (*action)(erow*, int, int)) {
-  /* If cx is being preceeded by \begin{word and next character is }*/
   erow* row = &E.row[E.cy];
   int i = E.cx;
   if (row->render[i] == '}') {
@@ -422,12 +442,12 @@ void duplicateChar(int c, void (*action)(erow*, int, int)) {
     if (row->render[i] == '\\' && row->render[i+1] == 'b' && row->render[i+2] == 'e'
         && row->render[i+3] == 'g' && row->render[i+4] == 'i'
         && row->render[i+5] == 'n' && row->render[i+6] == '{') {
-      /* find \end{ then find } and write there*/
       for (int j = E.cy; j < E.numrows; j++) {
         erow *searchrow = &E.row[j];
         char *match = strstr(searchrow->render, "\\end{");
         if (match) {
-          //editorSetStatusMessage(match - row->render);
+          // Subtract 7 bytes for "\begin{" and add 5 for "\end{".
+          // Subtract one more because E.cx is past the inserted byte.
           action(searchrow, match - searchrow->render + E.cx -7 + 4 - i, c);
           break;
         }
@@ -437,7 +457,6 @@ void duplicateChar(int c, void (*action)(erow*, int, int)) {
 }
 
 void duplicateDelete(void (*action)(erow*, int)) {
-  /* If cx is being preceeded by \begin{word and next character is }*/
   erow* row = &E.row[E.cy];
   int i = E.cx;
   if (row->render[i] == '}') {
@@ -450,12 +469,12 @@ void duplicateDelete(void (*action)(erow*, int)) {
     if (row->render[i] == '\\' && row->render[i+1] == 'b' && row->render[i+2] == 'e'
         && row->render[i+3] == 'g' && row->render[i+4] == 'i'
         && row->render[i+5] == 'n' && row->render[i+6] == '{') {
-      /* find \end{ then find } and write there*/
       for (int j = E.cy; j < E.numrows; j++) {
         erow *searchrow = &E.row[j];
         char *match = strstr(searchrow->render, "\\end{");
         if (match) {
           editorSetStatusMessage("Test");
+          // Backspace already moved E.cx to the offset of the deleted byte.
           action(searchrow, match - searchrow->render + E.cx -7 + 5 - i);
           break;
         }
@@ -466,6 +485,8 @@ void duplicateDelete(void (*action)(erow*, int)) {
 
 /*** syntax highlighting ***/
 
+// Walk backwards so the length of a possible command is known when we
+// reach its backslash. Unknown command names override the syntax colour.
 void spellRowCheck(erow* row) {
   int i = row->size;
 
@@ -473,8 +494,6 @@ void spellRowCheck(erow* row) {
   while (i > 0) {
     i -= 1;
     if (is_end_of_word(row->render[i]) || i == 0) {
-      //len_of_word++;
-      /* check if the word is a command */
       if (row->render[i] == '\\') {
         if (row->render[i+1] == '{' || row->render[i+1] == '}' ||
         (row->render[i+1] == '\\' && !(row->render[i+1] == '\\' && (i > 0 && row->render[i-1] == '\\'))) ||
@@ -492,6 +511,8 @@ void spellRowCheck(erow* row) {
               }
               k++;
             }
+            // A prefix like \xr is valid while the cursor is still at its
+            // end. Once the cursor moves away, require a complete name.
             if (key_commands.search_words[j][k-1] != '\0' && (i+k != E.cx || row != &E.row[E.cy])) {
               found_word = 0;
             }
@@ -535,6 +556,9 @@ void editorUpdateSyntax(erow *row) {
   int in_curly_bracket = 0;
   int in_align = 0;
   int in_align_star = 0;
+  // The previous row stores the product of the primes for its open modes.
+  // Each divides the product exactly when its mode continues on this row.
+  // 2 = align, 3 = align*, 5 = inline math ($), 7 = display math ($$).
   if (row->idx > 0) {
     if (E.row[row->idx - 1].hl_multiline_math % 2 == 0) {
       in_align = 1;
@@ -553,7 +577,6 @@ void editorUpdateSyntax(erow *row) {
   int i = 0;
   while (i < row->rsize) {
     char c = row->render[i];
-//    unsigned char prev_hl = (i > 0) ? row->hl[i - 1] : (int)HL_NORMAL;
 
     if (in_command) {
       if (is_end_of_command(c)) {
@@ -654,6 +677,8 @@ void editorUpdateSyntax(erow *row) {
       }
     }
 
+    // Recognise $$ before testing for a single $. Inside display math
+    // a lone unescaped dollar is highlighted as an error.
     if (in_displaymode) {
       row->hl[i] = HL_MATH;
       if (c == '\\' && i + 1 < row->rsize) {
@@ -701,13 +726,13 @@ void editorUpdateSyntax(erow *row) {
     i++;
   }
 
+  // Each inactive mode contributes 1. An edit to a delimiter can change
+  // the highlighting of every following line, so rescan from here to EOF.
   row->hl_multiline_math = (6 * in_displaymode + 1)* (4 * in_mathmode + 1)
                             * (1 * in_align + 1) * (2 * in_align_star + 1);
-  //int changed = (row->hl_multiline_math != i(4 * in_mathmode + 1) * (1 * in_align + 1) * (2 * in_align_star + 1));
   if (row->idx + 1 < E.numrows) {
     editorUpdateSyntax(&E.row[row->idx + 1]);
   }
-  //spellRowCheck(row);
 }
 
 int editorSyntaxToColor(int hl) {
@@ -759,6 +784,8 @@ void editorUpdateRow(erow *row) {
   editorUpdateSyntax(row);
 }
 
+// Moving rows changes their indices. Keep idx in sync with the array so
+// the syntax highlighter can find each row's neighbours after an edit.
 void editorInsertRow(int at, char *s, size_t len) {
   if (at < 0 || at > E.numrows) return;
 
@@ -832,12 +859,12 @@ void editorRowDelChar(erow *row, int at) {
 /*** editor operations ***/
 
 void editorInsertChar(int c) {
+  // The cursor can move past the last row before any text exists there.
   if (E.cy == E.numrows) {
     editorInsertRow(E.numrows, (char*)"", 0);
   }
   editorRowInsertChar(&E.row[E.cy], E.cx, c);
   E.cx++;
-  /* duplicates in next \begin if*/
   duplicateChar(c, editorRowInsertChar);
 }
 
@@ -847,6 +874,8 @@ void editorInsertNewline() {
   } else {
     erow *row = &E.row[E.cy];
     editorInsertRow(E.cy + 1, &row->chars[E.cx], row->size - E.cx);
+    // Inserting the suffix can reallocate E.row. Look up the original
+    // line again before truncating it at the split point.
     row = &E.row[E.cy];
     row->size = E.cx;
     row->chars[row->size] = '\0';
@@ -864,6 +893,7 @@ void editorDelChar() {
     editorRowDelChar(row, E.cx - 1);
     E.cx--;
   } else {
+    // At column zero, Backspace joins the lines. Keep the cursor at the join.
     E.cx = E.row[E.cy - 1].size;
     editorRowAppendString(&E.row[E.cy - 1], row->chars, row->size);
     editorDelRow(E.cy);
@@ -874,6 +904,9 @@ void editorDelChar() {
 }
 
 /*** file i/o ***/
+
+// Return the bytes for main.tex, including an LF after each row. The caller
+// owns the buffer and must use *buflen because there is no terminating NUL.
 char *editorRowsToString(int *buflen) {
   int totlen = 0;
   int j;
@@ -904,6 +937,8 @@ void addFigureName(const char *name) {
   strcat(names, "\n");
 }
 
+// Stream just main.tex from the PDF's ZIP contents. The caller reads the
+// source with getline() and closes the unzip process with pclose().
 FILE* getTexFile(char* filename){
   char command[100];
   strcpy(command, "unzip -p ");
@@ -916,7 +951,7 @@ void editorOpen(char *filename) {
   free(E.filename);
   E.filename = strdup(filename);
  
-  // If filename does not exists, create the file from a template.
+  // A named document needs an archive on disk for the next --save.
   char command[555];
   strcpy(command, "if [ ! -f "); 
   strcat(command, filename);
@@ -942,6 +977,8 @@ void editorOpen(char *filename) {
   E.dirty = 0;
 }
 
+// With no filename, load the same source but leave E.filename unset so
+// Ctrl-S prompts for a destination and uses --new on the first save.
 void openTemplate() {
   char templatepath[] = "/usr/local/src/TeX-edit/template.pdf";
   FILE *fp = getTexFile(templatepath);
@@ -960,6 +997,7 @@ void openTemplate() {
   E.dirty = 0;
 }
 
+// Ctrl-E rebuilds the last saved source. Unsaved edits stay in E.row.
 void compileOnly() {
   char command[200];
   strcpy(command, "TeX-edit-compile ");
@@ -968,6 +1006,8 @@ void compileOnly() {
   system(command);
 }
 
+// Ctrl-L starts at the first TeX error in the archived log. Each key
+// advances one line until Enter returns control to the editor.
 void viewTeXLog() {
   char command[100];
   strcpy(command, "unzip -p ");
@@ -1000,6 +1040,8 @@ void viewTeXLog() {
   return;
 }
 
+// After Ctrl-S, summarise the first recognised diagnostic in the message
+// bar. TeX often prints the relevant source context on the next line.
 void readTeXLog(FILE *fp) {
   char *line = NULL;
   char *line2 = NULL;
@@ -1060,7 +1102,9 @@ void readTeXLog(FILE *fp) {
   free(line);
 }
 
-// Use file descriptors for source and log so neither is limited by pipe size.
+// TeX-edit-compile reads main.tex on stdin and returns main.log on stdout.
+// Temporary files let the child write a long log while the parent waits.
+// Pass new figure names together in one newline-delimited argument.
 static bool saveDocument(const char *filename, bool isNew, FILE *source, FILE *log) {
   int len;
   char *buf = editorRowsToString(&len);
@@ -1096,6 +1140,9 @@ void editorSave() {
   }
   FILE *source = tmpfile();
   FILE *log = tmpfile();
+  // A document can be saved even when TeX reports an error. Commit the
+  // filename and clear pending edits only after the helper writes the file.
+  // On failure, keep the edits and figure names available for a retry.
   if (source && log && saveDocument(filename, !E.filename, source, log)) {
     E.filename = filename;
     free(pendingFigures);
@@ -1111,8 +1158,9 @@ void editorSave() {
   if (log) fclose(log);
 }
 
+// Ctrl-K creates the SVG in the current directory. Keep the source reference
+// and the filename queued for the next save in sync.
 void openInkscape() {
-  //Create empty inkscape file.
   char command[255];
   char *filenameSVG;
   filenameSVG = editorPrompt((char*)"(Remember to usepackage{svg}) Name of figure: %s");
@@ -1122,7 +1170,7 @@ void openInkscape() {
   strcat(command, " >/dev/null 2>&1");
   system(command);
 
-  //Write the latex code to include a figure
+  // Feed \includesvg through the usual typing path for syntax highlighting.
   char texCode[255];
   strcpy(texCode, "\\includesvg{");
   strcat(texCode, filenameSVG);
@@ -1131,7 +1179,6 @@ void openInkscape() {
     editorProcessKeypress(texCode[i]);
   }
 
-  //Open the new file in inkscape.
   char command2[255];
   strcpy(command2, "inkscape ");
   strcat(command2, filenameSVG);
@@ -1151,6 +1198,9 @@ void openPDF() {
 }
 
 /*** append buffer ***/
+
+// Build one terminal frame from text and ANSI escape sequences. ab.len
+// counts all bytes sent by write(), including the invisible control codes.
 struct abuf {
   char *b;
   int len;
@@ -1172,6 +1222,8 @@ void abFree(struct abuf *ab) {
 
 /*** output ***/
 
+// Shift the viewport just enough to keep the cursor visible. Use the
+// rendered column for horizontal scrolling so tabs count at display width.
 void editorScroll() {
   E.rx = 0;
   if (E.cy < E.numrows) {
@@ -1218,6 +1270,8 @@ void editorDrawRows(struct abuf *ab) {
       if (len > E.screencols) len = E.screencols;
       char *c = &E.row[filerow].render[E.coloff];
       unsigned char *hl = &E.row[filerow].hl[E.coloff];
+      // Reverse video marks selected cells. Resetting it also clears the
+      // foreground colour, so restore that colour before drawing more text.
       int current_color = -1;
       int j;
       for (j = 0; j < len; j++) {
@@ -1322,6 +1376,7 @@ void editorRefreshScreen() {
   editorDrawStatusBar(&ab);
   editorDrawMessageBar(&ab);
 
+  // ANSI cursor coordinates start at 1 and are relative to the viewport.
   char buf[32];
   snprintf(buf, sizeof(buf), "\x1b[%d;%dH", (E.cy - E.rowoff) + 1,
                                             (E.rx - E.coloff) + 1);
@@ -1389,6 +1444,8 @@ void editorCopy(const char *chars) {
   }
 }
 
+// The prompt contains a %s placeholder for the current input. Enter gives
+// the caller ownership of the buffer. Escape cancels and returns NULL.
 char *editorPrompt(char *prompt) {
   size_t bufsize = 128;
   char *buf = (char*)malloc(bufsize);
@@ -1421,12 +1478,12 @@ char *editorPrompt(char *prompt) {
   }
 }
 
+// Swap the source text while keeping each row's index in place. Rebuild
+// both rendered rows because their syntax depends on the preceding line.
 void swapRow(int a , int b){
-  /* Temporary variables */
   int tempsize = E.row[a].size;
   char* tempchars = E.row[a].chars;
 
-  /* Paste E.row[E.cy] into E.row[E.cy-1]*/
   E.row[a].size = E.row[b].size;
   E.row[a].chars = (char*)malloc(E.row[b].size + 1);
   memcpy(E.row[a].chars, E.row[b].chars, E.row[b].size);
@@ -1438,7 +1495,6 @@ void swapRow(int a , int b){
   E.row[a].hl_multiline_math = 0;
   editorUpdateRow(&E.row[a]);
 
-  /* Paste old E.row[E.cy-1] into E.row[E.cy]*/
   E.row[b].size = tempsize;
   E.row[b].chars = (char*)malloc(tempsize + 1);
   memcpy(E.row[b].chars, tempchars, tempsize);
@@ -1452,6 +1508,8 @@ void swapRow(int a , int b){
   E.dirty++;
 }
 
+// Shift-Up and Shift-Down repeat the horizontal selection steps across a
+// line break. This includes the break in the text copied or cut by the user.
 void editorShiftMoveCursor(int key) {
   switch (key) {
     case SHIFT_ARROW_LEFT:
@@ -1520,6 +1578,8 @@ void editorShiftMoveCursor(int key) {
   }
 }
 
+// Ctrl-Left and Ctrl-Right only navigate. The vertical shortcuts change
+// text, so swapRow and editorInsertNewline handle marking the file dirty.
 void editorCtrlMoveCursor(int key) {
   switch (key) {
     case CTRL_ARROW_LEFT:
@@ -1653,6 +1713,9 @@ void editorMoveCursor(int key) {
 
 void editorProcessKeypress(int c) { 
   editorSetStatusMessage("%d char", c);
+  // On systems with signed char, the UTF-8 bytes for Æ, Ø, Å and their
+  // lowercase forms arrive as negative values. The shared lead byte (0xC3)
+  // falls through to the c < 0 return. The second byte selects a TeX macro.
   switch (c) {
     case -123:
       editorInsertChar('{');      
@@ -1872,6 +1935,9 @@ void editorProcessKeypress(int c) {
         if (c == DEL_KEY) editorMoveCursor(ARROW_RIGHT);
         editorDelChar();
       } else if (H.size > 1) {
+        // A rightward selection ends with the cursor after the text, so
+        // repeated Backspace removes it. For a leftward selection the
+        // cursor is before the text, so step right before each deletion.
         if (H.dir < 0) {
           for (int i = 0; i < H.size - 1; i++) {
             editorDelChar();
@@ -1948,6 +2014,7 @@ void initEditor() {
   H.hy = NULL;
   H.dir = 0;
 
+  // Reserve the bottom two rows for status and messages on startup and resize.
   if (getWindowSize(&E.screenrows, &E.screencols) == -1) die("getWindowSize");
   E.screenrows -= 2;
 }

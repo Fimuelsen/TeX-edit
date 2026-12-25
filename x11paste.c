@@ -2,12 +2,15 @@
 #include <string.h> // strndup
 #include <X11/Xlib.h>
 
+// X11 reserves atom 31 for STRING, the fallback for older clipboard owners.
 int XA_STRING = 31;
 
 static Display * display;
 static Window window;
 static Atom UTF8;
 
+// The clipboard owner supplies the text on request. Ask for the format
+// named by atom and receive the reply in a property on our temporary window.
 char * XPasteType(Atom atom) {
 	XEvent event;
 	int format;
@@ -23,11 +26,13 @@ char * XPasteType(Atom atom) {
 	switch(event.type) {
 		case SelectionNotify:
 		if(event.xselection.selection != CLIPBOARD) break;
+		// A missing property means the owner declined this format.
 		if(event.xselection.property) {
 			XGetWindowProperty(event.xselection.display, event.xselection.requestor,
 				event.xselection.property, 0L,(~0L), 0, AnyPropertyType, &target,
 				&format, &size, &N,(unsigned char**)&data);
 			if(target == UTF8 || target == (Atom)XA_STRING) {
+				// Keep a copy that remains valid after editorPaste closes the display.
 				s = strndup(data, size);
 				XFree(data);
 			}
@@ -37,6 +42,8 @@ char * XPasteType(Atom atom) {
   return s;
 }
 
+// Prefer UTF-8. The caller frees the returned string with free() and
+// handles NULL when neither text format is available.
 char *XPaste() {
 	char * c = 0;
 	UTF8 = XInternAtom(display, "UTF8_STRING", True);
