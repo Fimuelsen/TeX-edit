@@ -13,6 +13,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -890,47 +891,17 @@ char *editorRowsToString(int *buflen) {
   return buf;
 }
 
-char figureNames[255];
+// Only newly created figures need importing. Existing SVGs travel with
+// the archive and never have their names interpreted by a shell.
+static char *pendingFigures = NULL;
 
-void readFigureNames() {
-  char command[100];
-  strcpy(command, "unzip -p ");
-  strcat(command, E.filename);
-  strcat(command, " figurenames.dat");
-
-  FILE* fp = popen(command, "r");
-  if (!fp) die("fopen");
-
-  strcpy(figureNames, "");
-
-  char *line = NULL;
-  size_t linecap = 0;
-  ssize_t linelen;
-  while ((linelen = getline(&line, &linecap, fp)) != -1) {
-    while (linelen > 0 && (line[linelen - 1] == '\n' ||
-                           line[linelen - 1] == '\r'))
-      linelen--;
-    strcat(figureNames, line);
-  }
-  free(line);
-  pclose(fp);
-}
-
-void addFigureName(char* figurename) {
-  strcat(figureNames, figurename);
-  strcat(figureNames, "\n");
-}
-
-void writeFigureNames(){
-  int len = strlen(figureNames);
-  int fd = open("/tmp/TeX-edit/figurenames.dat", O_RDWR | O_CREAT, 0644);
-  if (fd != -1) {
-    if (ftruncate(fd, len) != -1) {
-      if (write(fd, figureNames, len) == len) {
-        close(fd);
-      }
-    }
-  }
+void addFigureName(const char *name) {
+  size_t used = pendingFigures ? strlen(pendingFigures) : 0;
+  char *names = (char*)realloc(pendingFigures, used + strlen(name) + 2);
+  if (!names) die("realloc");
+  pendingFigures = names;
+  strcpy(names + used, name);
+  strcat(names, "\n");
 }
 
 FILE* getTexFile(char* filename){
@@ -1029,9 +1000,7 @@ void viewTeXLog() {
   return;
 }
 
-void readTeXLog() {
-  FILE *fp = popen("cat /tmp/TeX-edit/main.log", "r");
-  if (!fp) die("fopen");
+void readTeXLog(FILE *fp) {
   char *line = NULL;
   char *line2 = NULL;
   size_t linecap = 0;
@@ -1042,7 +1011,6 @@ void readTeXLog() {
       line[linelen - 1] = '\0';
       editorSetStatusMessage(line);
       free(line);
-      pclose(fp);
       return;
     }
     if (strncmp(line, "! Missing ", 9) == 0) {
@@ -1055,7 +1023,6 @@ void readTeXLog() {
               editorSetStatusMessage("Unknown Compiler Error");
       }
       free(line);
-      pclose(fp);
       return;
     }
     if (strncmp(line, "! Extra ", 7) == 0) {
@@ -1068,7 +1035,6 @@ void readTeXLog() {
         editorSetStatusMessage("Unknown Compiler Error");
       }
       free(line);
-      pclose(fp);
       return;
     }
     if (strncmp(line, "! Emergency stop.", 14) == 0) {
@@ -1081,108 +1047,68 @@ void readTeXLog() {
       editorSetStatusMessage("Unknown Compiler Error");
     }
       free(line);
-      pclose(fp);
       return;
     }
     if (strncmp(line, "!  ==> Fatal error occurred, no output PDF file produced!", 30) == 0) {
       line[linelen - 1] = '\0';
       editorSetStatusMessage(line);
       free(line);
-      pclose(fp);
       return;
     }
   }
   editorSetStatusMessage("Compiled succesfully.");
   free(line);
-  pclose(fp);
+}
+
+// Use file descriptors for source and log so neither is limited by pipe size.
+static bool saveDocument(const char *filename, bool isNew, FILE *source, FILE *log) {
+  int len;
+  char *buf = editorRowsToString(&len);
+  bool written = fwrite(buf, 1, len, source) == (size_t)len;
+  free(buf);
+  if (!written || fflush(source) != 0) return false;
+  rewind(source);
+
+  pid_t child = fork();
+  if (child == -1) return false;
+  if (child == 0) {
+    if (dup2(fileno(source), STDIN_FILENO) == -1 ||
+        dup2(fileno(log), STDOUT_FILENO) == -1 ||
+        !freopen("/dev/null", "w", stderr)) _exit(1);
+    execlp("TeX-edit-compile", "TeX-edit-compile", isNew ? "--new" : "--save",
+           filename, pendingFigures ? pendingFigures : "", (char*)NULL);
+    _exit(1);
+  }
+  int status;
+  while (waitpid(child, &status, 0) < 0) {
+    if (errno != EINTR) return false;
+  }
+  // Older installed helpers can return success without compiling anything.
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+         fseek(log, 0, SEEK_END) == 0 && ftell(log) > 0;
 }
 
 void editorSave() {
-  char command[255];
-
-  if (E.filename == NULL) {
-    E.filename = editorPrompt((char*)"Save as: %s");
-    if (E.filename == NULL) {
-      editorSetStatusMessage("Save aborted");
-      system("touch /tmp/TeX-edit/main.tex");
-      return;
-    }
+  char *filename = E.filename ? E.filename : editorPrompt((char*)"Save as: %s");
+  if (!filename) {
+    editorSetStatusMessage("Save aborted");
+    return;
+  }
+  FILE *source = tmpfile();
+  FILE *log = tmpfile();
+  if (source && log && saveDocument(filename, !E.filename, source, log)) {
+    E.filename = filename;
+    free(pendingFigures);
+    pendingFigures = NULL;
+    E.dirty = 0;
+    rewind(log);
+    readTeXLog(log);
   } else {
-    strcpy(command, "unzip -o ");
-    strcat(command, E.filename);
-    strcat(command, "-d /tmp/TeX-edit/ >/dev/null 2>&1");
-    system(command);
-    strcpy(command, "cp ");
-    strcat(command, E.filename);
-    strcat(command, " /tmp/TeX-edit/main.pdf >/dev/null 2>&1");
-    system(command);
+    if (!E.filename) free(filename);
+    editorSetStatusMessage("Save failed. Check the compiler, figures and output path.");
   }
-
-  //Overwrites /tmp/TeX-edit/figurenames.dat
-  writeFigureNames();
-
-  //Overwrites /tmp/TeX-edit/main.tex with current file.
-  int len;
-  char *buf = editorRowsToString(&len);
-  int fd = open("/tmp/TeX-edit/main.tex", O_RDWR | O_CREAT, 0644);
-  if (fd != -1) {
-    if (ftruncate(fd, len) != -1) {
-      if (write(fd, buf, len) == len) {
-        close(fd);
-        free(buf);
-        editorSetStatusMessage("%d bytes written to disk", len);
-        system("pdflatex --shell-escape -output-directory=/tmp/TeX-edit/ /tmp/TeX-edit/main.tex >/dev/null 2>&1");
-
-        /* Check for errors in main.log */
-        readTeXLog();
-
-
-        char command2[2000];
-        char command3[2000];
-        char listoffig[2000];
-        strcpy(command2, "zip -j /tmp/TeX-edit/main.zip /tmp/TeX-edit/main.tex /tmp/TeX-edit/main.aux /tmp/TeX-edit/main.log /tmp/TeX-edit/figurenames.dat");
-        strcpy(listoffig, " ");
-        char *curfig = figureNames;
-        while (curfig) {
-          char * nextfig = strchr(curfig, '\n');
-          if (nextfig) *nextfig = '\0';
-          strcat(listoffig, "/tmp/TeX-edit/");
-          strcat(listoffig, curfig);
-          strcat(listoffig, " ");
-          if (nextfig) *nextfig = '\n';
-          curfig = nextfig ? (nextfig+1) : NULL;
-        }
-        strcat(command2, listoffig);
-        strcat(command2, ">/dev/null 2>&1");
-        system(command2);
-        strcpy(command3, "rm /tmp/TeX-edit/main.log /tmp/TeX-edit/main.aux /tmp/TeX-edit/main.tex /tmp/TeX-edit/figurenames.dat");
-        strcat(command3, listoffig);
-        strcat(command3, " >/dev/null 2>&1");
-        system(command3);
-        system("rm -r /tmp/TeX-edit/svg-inkscape/ >/dev/null 2>&1");
-
-
-        FILE* pipeout;
-        strcpy(command, "python3 /usr/local/src/TeX-edit/polyglot/truepolyglot pdfzip --pdffile /tmp/TeX-edit/main.pdf --zipfile /tmp/TeX-edit/main.zip ");
-        strcat(command, E.filename);
-        strcat(command, " >/dev/null 2>&1");
-        pipeout = popen(command, "r"); /* TODO: Add error handling + solve issue with stdout flickering on screen */
-        pclose(pipeout);
-        system("rm /tmp/TeX-edit/main.pdf /tmp/TeX-edit/main.zip");
-        E.dirty = 0;
-
-        return;
-      }
-    }
-    close(fd);
-  }
-  free(buf);
-  system("rm /tmp/TeX-edit/main.log /tmp/TeX-edit/main.aux /tmp/TeX-edit/main.tex figurenames.dat");
-  system("rm -r /tmp/TeX-edit/svg-inkscape/ >/dev/null 2>&1");
-
-  //Remove .svg files in figurename.
-
-  editorSetStatusMessage("Can't save! I/O error: %s", strerror(errno));
+  if (source) fclose(source);
+  if (log) fclose(log);
 }
 
 void openInkscape() {
@@ -2061,12 +1987,10 @@ int main(int argc, char *argv[]) {
   if (argc >= 2) {
     editorOpen(argv[1]);
     spellCheck();
-    readFigureNames();
   } else {
     openTemplate();
   }
   
-  system("mkdir /tmp/TeX-edit >/dev/null 2>&1");
   editorSetStatusMessage("HELP: Ctrl-S = save | Ctrl-Q = quit");
 
   signal(SIGWINCH, handleResize);

@@ -1,6 +1,5 @@
 """Exercise the actual PDF/ZIP workflow with pdfLaTeX and the bundled merger."""
 
-import unittest
 from zipfile import ZipFile, is_zipfile
 
 from tests.support import DOWN, END, ProjectTest, ctrl
@@ -165,6 +164,8 @@ class DocumentTests(ProjectTest):
             archive.write(self.cwd / "main.tex", "main.tex")
             archive.writestr("figurenames.dat", "plot.svg\n")
             archive.writestr("plot.svg", b"<svg/>")
+            # A second, unlisted file must also survive the round trip.
+            archive.writestr("images/other plot.SVG", b"<svg><g/></svg>")
         self.command("python3", "install/polyglot/truepolyglot", "pdfzip",
                      "--pdffile", "main.pdf", "--zipfile", "main.zip", "book.pdf")
         self.assert_figure()
@@ -174,8 +175,8 @@ class DocumentTests(ProjectTest):
             self.assertEqual(archive.read("figurenames.dat"), b"plot.svg\n")
             self.assertIn("plot.svg", archive.namelist())
             self.assertEqual(archive.read("plot.svg"), b"<svg/>")
+            self.assertEqual(archive.read("images/other plot.SVG"), b"<svg><g/></svg>")
 
-    @unittest.expectedFailure
     def test_save_preserves_embedded_figure(self):
         self.make_with_figure()
         editor = self.open_editor("book.pdf")
@@ -183,9 +184,34 @@ class DocumentTests(ProjectTest):
         self.assert_document("book.pdf", article("Original changed"), "Original changed")
         self.assert_figure()
 
-    @unittest.expectedFailure
     def test_compile_preserves_embedded_figure(self):
         self.make_with_figure()
         self.command("TeX-edit-compile", "book.pdf")
         self.assert_document("book.pdf", article("Original"), "Original")
         self.assert_figure()
+
+    def test_repeated_save_and_recompile_preserve_figures(self):
+        self.make_with_figure()
+        editor = self.open_editor("book.pdf")
+        editor.press(DOWN, DOWN, END, " one", ctrl("s"), " two", ctrl("s"))
+        editor.quit()
+        self.command("TeX-edit-compile", "book.pdf")
+        self.assert_document("book.pdf", article("Original one two"), "Original one two")
+        self.assert_figure()
+
+    def test_missing_new_figure_keeps_document_and_allows_retry(self):
+        self.make_with_figure()
+        original = (self.cwd / "book.pdf").read_bytes()
+        editor = self.open_editor("book.pdf")
+        # Comment the inclusion so this test does not require Inkscape.
+        editor.press(DOWN, DOWN, END, "%", ctrl("k"), "new.svg\r", ctrl("s"))
+        self.assertIn("Save failed", editor.message)
+        self.assertIn("(modified)", editor.status)
+        self.assertEqual((self.cwd / "book.pdf").read_bytes(), original)
+        (self.cwd / "new.svg").write_bytes(b"<svg></svg>")
+        editor.press(ctrl("s"))
+        editor.quit()
+        with ZipFile(self.cwd / "book.pdf") as archive:
+            self.assertEqual(archive.read("plot.svg"), b"<svg/>")
+            self.assertEqual(archive.read("new.svg"), b"<svg></svg>")
+            self.assertEqual(archive.read("figurenames.dat"), b"plot.svg\nnew.svg\n")

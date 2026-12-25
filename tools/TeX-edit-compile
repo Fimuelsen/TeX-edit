@@ -1,18 +1,62 @@
 #!/bin/bash
-if ! test -a $1; then 
-	echo "Incorrect filename:"  $1 "does not exists." 
-	exit
+# The editor supplies edited TeX on stdin and receives the compiler log on
+# stdout. A normal command-line recompile uses the archived source.
+set -e
+mode=compile
+if [[ $1 == --save || $1 == --new ]]; then
+    mode=$1
+    shift
+    exec 3>&1 1>&2
 fi
-if test -d /tmp/TeX-edit; then 
-	echo "Using /tmp/TeX-edit."
-else 
-	mkdir /tmp/TeX-edit
+target=$1
+if [[ $mode != --new && ! -f $target ]]; then
+    echo "Incorrect filename: $target does not exist."
+    exit 1
 fi
-unzip -o $1 -d /tmp/TeX-edit/
-cp $1 /tmp/TeX-edit/main.pdf
-pdflatex --shell-escape -output-directory=/tmp/TeX-edit/ /tmp/TeX-edit/main.tex
-zip -j /tmp/TeX-edit/main.zip /tmp/TeX-edit/main.tex /tmp/TeX-edit/main.aux /tmp/TeX-edit/main.log /tmp/TeX-edit/figurenames.dat
-python3 /usr/local/src/TeX-edit/polyglot/truepolyglot pdfzip --pdffile /tmp/TeX-edit/main.pdf --zipfile /tmp/TeX-edit/main.zip $1
-rm /tmp/TeX-edit/main.pdf /tmp/TeX-edit/main.zip
-rm /tmp/TeX-edit/main.log /tmp/TeX-edit/main.aux /tmp/TeX-edit/main.tex /tmp/TeX-edit/figurenames.dat
-exit
+
+work=$(mktemp -d)
+output=
+cleanup() {
+    rm -rf -- "$work"
+    if [[ -n $output ]]; then rm -f -- "$output"; fi
+}
+trap cleanup EXIT
+
+if [[ $mode != --new ]]; then
+    unzip -qo "$target" -d "$work"
+    # Retain the last PDF if TeX cannot render the edited source.
+    cp -- "$target" "$work/main.pdf"
+fi
+touch "$work/figurenames.dat"
+if [[ $mode != compile ]]; then
+    cat > "$work/main.tex"
+    # Ctrl-K creates new figures in the editor's current directory.
+    while IFS= read -r figure; do
+        [[ -n $figure ]] || continue
+        [[ $figure != */* && $figure == *.[sS][vV][gG] ]] || exit 1
+        cp -- "$figure" "$work/$figure"
+        if ! grep -Fxq -- "$figure" "$work/figurenames.dat"; then
+            printf '%s\n' "$figure" >> "$work/figurenames.dat"
+        fi
+    done <<< "$2"
+fi
+
+# TeX can report errors while still producing a usable PDF and log.
+TEXINPUTS="$work:${TEXINPUTS:-}" pdflatex --shell-escape -interaction=nonstopmode -output-directory="$work" "$work/main.tex" || true
+if [[ $mode != compile ]]; then cat "$work/main.log" >&3; fi
+
+# Only this document's files are in the private directory. Preserve SVGs
+# even if an older document has an incomplete figure list.
+(
+    cd "$work"
+    shopt -s nullglob globstar dotglob
+    files=(main.tex main.log figurenames.dat)
+    if [[ -f main.aux ]]; then files+=(main.aux); fi
+    rm -f main.zip
+    zip -q -MM main.zip "${files[@]}" ./**/*.[sS][vV][gG]
+)
+output=$(mktemp -- "$target.XXXXXX")
+python3 /usr/local/src/TeX-edit/polyglot/truepolyglot pdfzip --pdffile "$work/main.pdf" --zipfile "$work/main.zip" "$output"
+if [[ -f $target ]]; then chmod --reference="$target" "$output"; fi
+mv -f -- "$output" "$target"
+output=

@@ -63,6 +63,7 @@ between the two curly brackets.
 
 Typing \be and pressing TAB will create both \begin{} and \end{} while positioning the cursor between the curly bracket. 
 Moreover when filling out a "\begin{}" the TeX-editor will automatically fill out the "\end{}"-portion aswell. 
+
 ![alt text](example2.svg)
 
 ### Highlighting
@@ -71,6 +72,21 @@ Text in mathmode is always colored green, so if you forget a "$"-sign somwhere, 
 
 ### Debug
 TeX-editor can help you debug by automatically highlighting the relevant part of the compile error message.
+
+## Saving embedded figures
+
+Ctrl-S and `TeX-edit-compile` now share the same compilation script. Update
+both the editor and script together. For an existing installation, run
+the following from the repository root.
+
+```sh
+make
+sudo install -m 755 tools/TeX-edit-compile TeX-edit /usr/local/bin/
+```
+
+Each save preserves embedded SVGs, including those absent from the figure
+list. If a previous version already lost a figure, restore it from an earlier
+document or a separate copy of the SVG.
 
 ## Running the regression tests
 
@@ -107,12 +123,10 @@ tests check both views of the same file with `pdftotext` and Python's
 
 ### Known issues covered by tests
 
-Four tests use `unittest.expectedFailure`. They still run. When a fix makes one
+Two tests use `unittest.expectedFailure`. They still run. When a fix makes one
 pass, the suite reports an unexpected success. Remove the corresponding
 decorator with the fix.
 
-- Ctrl-S and `TeX-edit-compile` can each drop an embedded SVG while keeping its
-  name in `figurenames.dat`. Keep a separate copy of figures.
 - Ctrl-X with no selection deletes the previous character.
 - Ctrl-Left and Ctrl-Right mark the document as modified.
 
