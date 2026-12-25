@@ -26,7 +26,6 @@ class KnownBugTests(ProjectTest):
         with ZipFile(self.cwd / name) as archive:
             return archive.read("main.tex")
 
-    @known_bug
     def test_01_save_preserves_source_when_filename_has_spaces(self):
         name = "My Notes.pdf"
         shutil.copyfile(self.template, self.cwd / name)
@@ -87,15 +86,12 @@ class KnownBugTests(ProjectTest):
         editor.quit(ctrl("p"))
 
     # Each shortcut needs its own process so one crash cannot mask another.
-    @known_bug
     def test_05_view_pdf_before_first_save(self):
         self.check_unnamed_shortcut("o")
 
-    @known_bug
     def test_05_view_log_before_first_save(self):
         self.check_unnamed_shortcut("l")
 
-    @known_bug
     def test_05_compile_before_first_save(self):
         self.check_unnamed_shortcut("e")
 

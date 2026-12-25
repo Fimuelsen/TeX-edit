@@ -6,8 +6,23 @@ To open a TeX-edit compatible pdf file with the TeX-editor, open a terminal and 
 ```
 TeX-edit filename.pdf
 ```
-If the file doesn't exists one will be made from a standard template. 
-If no filename is provided, the TeX-editor will prompt the user for one when attempting to save.
+TeX-edit creates a missing document from the standard template. If it cannot
+read `main.tex` from an existing document, it stops before opening the editor
+so an empty buffer cannot replace your source.
+
+Quote paths containing spaces in the terminal, for example
+
+```sh
+TeX-edit "Class notes/Week 1.pdf"
+```
+
+If you start TeX-edit without a filename, Ctrl+S asks where to save. Type the
+path directly, without shell quotes. If a regular file already exists there,
+press **y** or **Y** to replace the entire file, including its embedded source
+and figures. Enter, Escape or any other key cancels the save and keeps your
+draft open. Press Ctrl+S again to choose a different name. Subsequent saves
+update the named document without asking again.
+
 To extract a pure PDF file from a TeX-edit-pdf file do 
 ```
 TeX-edit-extractPDF filename.pdf
@@ -27,7 +42,9 @@ TeX-edit-make filename.pdf
 - Ctrl-P = Force Quit
 - Ctrl-R = Move cursor to left
 - Ctrl-H = Delete the highlighted text or if none is highlighted deletes the previous character 
-- Ctrl-O = Open PDF file with default (PDF) viewer 
+- Ctrl-O = Open the saved PDF in the default viewer
+- Ctrl-E = Recompile the last saved source
+- Ctrl-L = View the saved compiler log
 - Ctrl-K = Create new SVG file and open it in Inkscape.
 
 - Ctrl-C = Copy the selection to the clipboard without adding a trailing newline.
@@ -90,13 +107,13 @@ TeX-editor can help you debug by automatically highlighting the relevant part of
 
 ## Saving embedded figures
 
-Ctrl-S and `TeX-edit-compile` now share the same compilation script. Update
-both the editor and script together. For an existing installation, run
+Ctrl-S and `TeX-edit-compile` share the same compilation script. Update
+the editor and its tools together. For an existing installation, run
 the following from the repository root.
 
 ```sh
 make
-sudo install -m 755 tools/TeX-edit-compile TeX-edit /usr/local/bin/
+sudo install -m 755 TeX-edit tools/TeX-edit-compile tools/TeX-edit-make tools/TeX-edit-extractPDF /usr/local/bin/
 ```
 
 Each save preserves embedded SVGs, including those absent from the figure

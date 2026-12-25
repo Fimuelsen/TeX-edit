@@ -3,7 +3,7 @@
 # stdout. A normal command-line recompile uses the archived source.
 set -e
 mode=compile
-if [[ $1 == --save || $1 == --new ]]; then
+if [[ $1 == --save || $1 == --new || $1 == --replace ]]; then
     mode=$1
     shift
     # Keep the editor's log stream on descriptor 3. Send routine output
@@ -11,6 +11,7 @@ if [[ $1 == --save || $1 == --new ]]; then
     exec 3>&1 1>&2
 fi
 target=$1
+if [[ $target == -* ]]; then target="./$target"; fi
 if [[ $mode != --new && ! -f $target ]]; then
     echo "Incorrect filename: $target does not exist."
     exit 1
@@ -24,10 +25,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Both --save and a standalone recompile need the existing archive.
-# With --save, the editor then supplies a replacement main.tex on stdin.
-if [[ $mode != --new ]]; then
-    unzip -qo "$target" -d "$work"
+# Only updates to the same document inherit its figures and previous PDF.
+# A confirmed --replace starts a fresh archive just like --new.
+if [[ $mode == --save || $mode == compile ]]; then
+    unzip -qo -- "$target" -d "$work"
     # Retain the last PDF if TeX cannot render the edited source.
     cp -- "$target" "$work/main.pdf"
 fi
@@ -62,10 +63,18 @@ if [[ $mode != compile ]]; then cat "$work/main.log" >&3; fi
     rm -f main.zip
     zip -q -MM main.zip "${files[@]}" ./**/*.[sS][vV][gG]
 )
-# Build beside the target so the final rename stays on one filesystem.
+# Build beside the target so the final operation stays on one filesystem.
 # If merging fails, the EXIT trap removes the partial output.
+[[ -s $work/main.pdf && -s $work/main.log ]] || exit 1
 output=$(mktemp -- "$target.XXXXXX")
 python3 /usr/local/src/TeX-edit/polyglot/truepolyglot pdfzip --pdffile "$work/main.pdf" --zipfile "$work/main.zip" "$output"
-if [[ -f $target ]]; then chmod --reference="$target" "$output"; fi
-mv -f -- "$output" "$target"
-output=
+[[ -s $output ]] || exit 1
+if [[ $mode == --new ]]; then
+    # Linking fails atomically if another process claimed the name while
+    # TeX ran. The EXIT trap removes the temporary name in either case.
+    ln -T -- "$output" "$target"
+else
+    chmod --reference="$target" "$output"
+    mv -fT -- "$output" "$target"
+    output=
+fi

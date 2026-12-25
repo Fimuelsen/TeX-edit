@@ -1,7 +1,6 @@
 #!/bin/bash
 # Package an existing main.pdf and its source without running pdfLaTeX.
-# Both packaging paths remove the input files after invoking the merger,
-# even if it fails. Run this command on working copies.
+# Both packaging paths remove the input files after a successful merge.
 
 prompt_confirm() {
   while true; do
@@ -27,15 +26,15 @@ do
 	exit 
         ;;
         o) FILENAME=$OPTARG
-       	if test -a $FILENAME; then 
-		echo $FILENAME "is getting overwritten."
+	if [[ -e $FILENAME ]]; then
+		echo "$FILENAME is getting overwritten."
 	fi
 	if test -a main.zip; then 
 		echo "The file main.zip is getting overwritten."
 	fi;;
         s) FILENAME=$OPTARG
-        zip -j main.zip main.tex main.aux main.log figurenames.dat >/dev/null 2>&1
-	python3 /usr/local/src/TeX-edit/polyglot/truepolyglot pdfzip --pdffile main.pdf --zipfile main.zip $FILENAME >/dev/null 2>&1
+        zip -j main.zip main.tex main.aux main.log figurenames.dat >/dev/null 2>&1 || exit 1
+	python3 /usr/local/src/TeX-edit/polyglot/truepolyglot pdfzip --pdffile main.pdf --zipfile main.zip "$FILENAME" >/dev/null 2>&1 || exit 1
 	rm main.zip main.tex main.aux main.log figurenames.dat main.pdf >/dev/null 2>&1
 	exit
         ;;
@@ -48,8 +47,8 @@ if [[ -z "$FILENAME" ]]; then
 		echo "No filename entered."
 		exit 0
 	fi
-	if test -a $FILENAME; then 
-		echo "filename"  $FILENAME "already exists. Are you sure you want to overwrite it?" 
+	if [[ -e $FILENAME ]]; then
+		echo "filename $FILENAME already exists. Are you sure you want to overwrite it?"
 		prompt_confirm "Overwrite File?" || exit 0
 	fi
 	if test -a main.zip; then 
@@ -77,8 +76,8 @@ if ! test -a figurenames.dat; then
 fi
 
 # Keep the files at the ZIP root so the editor can request main.tex by name.
-zip -j main.zip main.tex main.aux main.log figurenames.dat
+zip -j main.zip main.tex main.aux main.log figurenames.dat || exit 1
 
-python3 /usr/local/src/TeX-edit/polyglot/truepolyglot pdfzip --pdffile main.pdf --zipfile main.zip $FILENAME
+python3 /usr/local/src/TeX-edit/polyglot/truepolyglot pdfzip --pdffile main.pdf --zipfile main.zip "$FILENAME" || exit 1
 
 rm main.zip main.tex main.aux main.log figurenames.dat main.pdf

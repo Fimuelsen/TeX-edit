@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -937,32 +938,55 @@ void addFigureName(const char *name) {
   strcat(names, "\n");
 }
 
-// Stream just main.tex from the PDF's ZIP contents. The caller reads the
-// source with getline() and closes the unzip process with pclose().
-FILE* getTexFile(char* filename){
-  char command[100];
-  strcpy(command, "unzip -p ");
-  strcat(command, filename);
-  strcat(command, " main.tex");
-  return popen(command, "r");
+// Pass each document path as one argument. No shell interprets the user's
+// filename. Keep the child's input and diagnostics off the raw terminal.
+template <typename... Args>
+static bool runTool(FILE *input, FILE *output, const char *tool, Args... args) {
+  pid_t child = fork();
+  if (child == -1) return false;
+  if (child == 0) {
+    int nullfd = open("/dev/null", O_RDWR);
+    if (nullfd < 0 ||
+        dup2(input ? fileno(input) : nullfd, STDIN_FILENO) == -1 ||
+        dup2(output ? fileno(output) : nullfd, STDOUT_FILENO) == -1 ||
+        dup2(nullfd, STDERR_FILENO) == -1) _exit(1);
+    close(nullfd);
+    execlp(tool, tool, args..., (char*)NULL);
+    _exit(1);
+  }
+  int status;
+  while (waitpid(child, &status, 0) < 0) {
+    if (errno != EINTR) return false;
+  }
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
-void editorOpen(char *filename) {
-  free(E.filename);
-  E.filename = strdup(filename);
- 
-  // A named document needs an archive on disk for the next --save.
-  char command[555];
-  strcpy(command, "if [ ! -f "); 
-  strcat(command, filename);
-  strcat(command, " ]; then ");
-  strcat(command, "cp /usr/local/src/TeX-edit/template.pdf ");
-  strcat(command, filename);
-  strcat(command, "; fi");
-  system(command);
+// Check unzip's exit status before accepting any bytes. An empty main.tex
+// is valid, but a missing or partially extracted one must never be saved.
+static FILE *archiveMember(const char *filename, const char *member) {
+  FILE *fp = tmpfile();
+  if (!fp) return NULL;
+  if (!runTool(NULL, fp, "unzip", "-p", "--", filename, member) ||
+      fseek(fp, 0, SEEK_SET) != 0) {
+    fclose(fp);
+    return NULL;
+  }
+  return fp;
+}
 
-  FILE *fp = getTexFile(filename);
-  if (!fp) die("fopen");
+static bool editorOpen(const char *filename) {
+  const char *templatePath = "/usr/local/src/TeX-edit/template.pdf";
+  const char *path = filename ? filename : templatePath;
+  struct stat info;
+  if (stat(path, &info) == -1) {
+    // Never replace a file created between the existence check and cp.
+    if (!filename || errno != ENOENT ||
+        !runTool(NULL, NULL, "cp", "-nT", "--", templatePath, path) ||
+        stat(path, &info) == -1) return false;
+  }
+  if (!S_ISREG(info.st_mode)) return false;
+  FILE *fp = archiveMember(path, "main.tex");
+  if (!fp) return false;
   char *line = NULL;
   size_t linecap = 0;
   ssize_t linelen;
@@ -973,70 +997,56 @@ void editorOpen(char *filename) {
     editorInsertRow(E.numrows, line, linelen);
   }
   free(line);
-  pclose(fp);
-  E.dirty = 0;
-}
+  bool complete = feof(fp) && !ferror(fp);
+  fclose(fp);
+  if (!complete) return false;
 
-// With no filename, load the same source but leave E.filename unset so
-// Ctrl-S prompts for a destination and uses --new on the first save.
-void openTemplate() {
-  char templatepath[] = "/usr/local/src/TeX-edit/template.pdf";
-  FILE *fp = getTexFile(templatepath);
-  if (!fp) die("fopen");
-  char *line = NULL;
-  size_t linecap = 0;
-  ssize_t linelen;
-  while ((linelen = getline(&line, &linecap, fp)) != -1) {
-    while (linelen > 0 && (line[linelen - 1] == '\n' ||
-                           line[linelen - 1] == '\r'))
-      linelen--;
-    editorInsertRow(E.numrows, line, linelen);
+  // Without a filename, Ctrl-S must still ask for a destination.
+  if (filename) {
+    E.filename = strdup(filename);
+    if (!E.filename) die("strdup");
+    spellCheck();
   }
-  free(line);
-  pclose(fp);
   E.dirty = 0;
+  return true;
 }
 
 // Ctrl-E rebuilds the last saved source. Unsaved edits stay in E.row.
 void compileOnly() {
-  char command[200];
-  strcpy(command, "TeX-edit-compile ");
-  strcat(command, E.filename);
-  strcat(command, " >/dev/null 2>&1");
-  system(command);
+  if (!runTool(NULL, NULL, "TeX-edit-compile", E.filename))
+    editorSetStatusMessage("Recompile failed.");
 }
 
 // Ctrl-L starts at the first TeX error in the archived log. Each key
 // advances one line until Enter returns control to the editor.
 void viewTeXLog() {
-  char command[100];
-  strcpy(command, "unzip -p ");
-  strcat(command, E.filename);
-  strcat(command, " main.log");
-  FILE *fp = popen(command, "r");
-  if (!fp) die("fopen");
+  FILE *fp = archiveMember(E.filename, "main.log");
+  if (!fp) {
+    editorSetStatusMessage("Cannot read main.log.");
+    return;
+  }
   char *line = NULL;
   size_t linecap = 0;
   ssize_t linelen;
   while ((linelen = getline(&line, &linecap, fp)) != -1) {
     if (line[0] == '!') {
-      editorSetStatusMessage(line);
+      editorSetStatusMessage("%s", line);
       editorRefreshScreen();
       int c = editorReadKey();
       while ((linelen = getline(&line, &linecap, fp)) != -1 && c != 13) {
-        editorSetStatusMessage(line);
+        editorSetStatusMessage("%s", line);
         editorRefreshScreen();
         c = editorReadKey();
       }
       editorSetStatusMessage("");
       free(line);
-      pclose(fp);
+      fclose(fp);
       return;
     }
   }
   editorSetStatusMessage("No compile errors found.");
   free(line);
-  pclose(fp);
+  fclose(fp);
   return;
 }
 
@@ -1051,7 +1061,7 @@ void readTeXLog(FILE *fp) {
   while ((linelen = getline(&line, &linecap, fp)) != -1) {
     if (strncmp(line, "LaTeX Warning: ", 14) == 0) {
       line[linelen - 1] = '\0';
-      editorSetStatusMessage(line);
+      editorSetStatusMessage("%s", line);
       free(line);
       return;
     }
@@ -1060,7 +1070,7 @@ void readTeXLog(FILE *fp) {
       if ((linelen2 = getline(&line2, &linecap, fp)) != -1) {
         line2[linelen2 - 1] = '\0';
         strcat(line, line2);
-        editorSetStatusMessage(line);
+        editorSetStatusMessage("%s", line);
       } else {
               editorSetStatusMessage("Unknown Compiler Error");
       }
@@ -1072,7 +1082,7 @@ void readTeXLog(FILE *fp) {
       if ((linelen2 = getline(&line2, &linecap, fp)) != -1) {
         line2[linelen2 - 1] = '\0';
         strcat(line, line2);
-        editorSetStatusMessage(line);
+        editorSetStatusMessage("%s", line);
       } else {
         editorSetStatusMessage("Unknown Compiler Error");
       }
@@ -1084,7 +1094,7 @@ void readTeXLog(FILE *fp) {
       if ((linelen2 = getline(&line2, &linecap, fp)) != -1) {
         line2[linelen2 - 1] = '\0';
         strcat(line, line2);
-        editorSetStatusMessage(line);
+        editorSetStatusMessage("%s", line);
     } else {
       editorSetStatusMessage("Unknown Compiler Error");
     }
@@ -1093,7 +1103,7 @@ void readTeXLog(FILE *fp) {
     }
     if (strncmp(line, "!  ==> Fatal error occurred, no output PDF file produced!", 30) == 0) {
       line[linelen - 1] = '\0';
-      editorSetStatusMessage(line);
+      editorSetStatusMessage("%s", line);
       free(line);
       return;
     }
@@ -1105,7 +1115,7 @@ void readTeXLog(FILE *fp) {
 // TeX-edit-compile reads main.tex on stdin and returns main.log on stdout.
 // Temporary files let the child write a long log while the parent waits.
 // Pass new figure names together in one newline-delimited argument.
-static bool saveDocument(const char *filename, bool isNew, FILE *source, FILE *log) {
+static bool saveDocument(const char *filename, const char *mode, FILE *source, FILE *log) {
   int len;
   char *buf = editorRowsToString(&len);
   bool written = fwrite(buf, 1, len, source) == (size_t)len;
@@ -1113,37 +1123,56 @@ static bool saveDocument(const char *filename, bool isNew, FILE *source, FILE *l
   if (!written || fflush(source) != 0) return false;
   rewind(source);
 
-  pid_t child = fork();
-  if (child == -1) return false;
-  if (child == 0) {
-    if (dup2(fileno(source), STDIN_FILENO) == -1 ||
-        dup2(fileno(log), STDOUT_FILENO) == -1 ||
-        !freopen("/dev/null", "w", stderr)) _exit(1);
-    execlp("TeX-edit-compile", "TeX-edit-compile", isNew ? "--new" : "--save",
-           filename, pendingFigures ? pendingFigures : "", (char*)NULL);
-    _exit(1);
-  }
-  int status;
-  while (waitpid(child, &status, 0) < 0) {
-    if (errno != EINTR) return false;
-  }
   // Older installed helpers can return success without compiling anything.
-  return WIFEXITED(status) && WEXITSTATUS(status) == 0 &&
+  return runTool(source, log, "TeX-edit-compile", mode, filename,
+                 pendingFigures ? pendingFigures : "") &&
          fseek(log, 0, SEEK_END) == 0 && ftell(log) > 0;
 }
 
+// Only the first save chooses a destination. Once the document has a
+// filename, Ctrl-S updates its archive and keeps the embedded figures.
+static const char *firstSaveMode(const char *filename) {
+  struct stat info;
+  if (lstat(filename, &info) == -1) {
+    if (errno == ENOENT) return "--new";
+    editorSetStatusMessage("Cannot check the destination. Save aborted.");
+    return NULL;
+  }
+  if (!S_ISREG(info.st_mode)) {
+    editorSetStatusMessage("Choose a regular file. Save aborted.");
+    return NULL;
+  }
+
+  editorSetStatusMessage("Overwrite? [y/N] %s", filename);
+  editorRefreshScreen();
+  int answer = editorReadKey();
+  if (answer == 'y' || answer == 'Y') return "--replace";
+  editorSetStatusMessage("Save aborted");
+  return NULL;
+}
+
 void editorSave() {
-  char *filename = E.filename ? E.filename : editorPrompt((char*)"Save as: %s");
+  char *filename = E.filename;
+  const char *mode = "--save";
   if (!filename) {
-    editorSetStatusMessage("Save aborted");
-    return;
+    filename = editorPrompt((char*)"Save as: %s");
+    if (!filename || !*filename) {
+      free(filename);
+      editorSetStatusMessage("Save aborted");
+      return;
+    }
+    mode = firstSaveMode(filename);
+    if (!mode) {
+      free(filename);
+      return;
+    }
   }
   FILE *source = tmpfile();
   FILE *log = tmpfile();
   // A document can be saved even when TeX reports an error. Commit the
   // filename and clear pending edits only after the helper writes the file.
   // On failure, keep the edits and figure names available for a retry.
-  if (source && log && saveDocument(filename, !E.filename, source, log)) {
+  if (source && log && saveDocument(filename, mode, source, log)) {
     E.filename = filename;
     free(pendingFigures);
     pendingFigures = NULL;
@@ -1189,12 +1218,8 @@ void openInkscape() {
 }
 
 void openPDF() {
-  char command[255];
-
-  strcpy(command, "xdg-open ");
-  strcat(command, E.filename);
-  strcat(command, " >/dev/null 2>&1");
-  system(command);
+  if (!runTool(NULL, NULL, "xdg-open", E.filename))
+    editorSetStatusMessage("Cannot open PDF.");
 }
 
 /*** append buffer ***/
@@ -1806,7 +1831,12 @@ void editorProcessKeypress(int c) {
       break;
 
     case CTRL_KEY('E'):
-      compileOnly();
+    case CTRL_KEY('L'):
+    case CTRL_KEY('O'):
+      if (!E.filename) editorSetStatusMessage("Save the document first.");
+      else if (c == CTRL_KEY('E')) compileOnly();
+      else if (c == CTRL_KEY('L')) viewTeXLog();
+      else openPDF();
       break;
 
     case CTRL_KEY('F'):
@@ -1822,15 +1852,7 @@ void editorProcessKeypress(int c) {
       openInkscape();
       break;
 
-    case CTRL_KEY('L'):
-    viewTeXLog();
-      break;
-
     case CTRL_KEY('N'):
-      break;
-
-    case CTRL_KEY('O'):
-      openPDF();
       break;
 
     case CTRL_KEY('P'):
@@ -2031,11 +2053,11 @@ int main(int argc, char *argv[]) {
 
   enableRawMode();
   initEditor();
-  if (argc >= 2) {
-    editorOpen(argv[1]);
-    spellCheck();
-  } else {
-    openTemplate();
+  const char *filename = argc >= 2 ? argv[1] : NULL;
+  if (!editorOpen(filename)) {
+    fprintf(stderr, "Cannot load main.tex from %s. Opening aborted.\r\n",
+            filename ? filename : "the template");
+    return 1;
   }
   
   editorSetStatusMessage("HELP: Ctrl-S = save | Ctrl-Q = quit");

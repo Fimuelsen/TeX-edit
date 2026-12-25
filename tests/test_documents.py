@@ -51,15 +51,48 @@ class DocumentTests(ProjectTest):
         reopened.quit()
         self.assert_document("book.pdf", article("Original\tchapter two"), "Original chapter two")
 
+    def test_01_spaced_path_is_one_argument_to_document_tools(self):
+        folder = self.cwd / "Class notes"
+        folder.mkdir()
+        name = "Class notes/Friday's draft.pdf"
+        self.prepare_inputs(printed="Before", source="After")
+        self.command("TeX-edit-make", name)
+        editor = self.open_editor(name)
+        self.assertEqual(editor.lines[2], "After")
+        editor.press(ctrl("e"))
+        self.assert_document(name, article("After"), "After")
+        editor.press(ctrl("l"))
+        self.assertIn("No compile errors", editor.message)
+        editor.press(ctrl("o"))
+        self.assertEqual((self.cwd / "viewer.args").read_text().splitlines(), [name])
+        editor.press(DOWN, DOWN, END, " edits", ctrl("s"))
+        editor.quit()
+        self.assert_document(name, article("After edits"), "After edits")
+        reopened = self.open_editor(name)
+        self.assertEqual(reopened.lines[2], "After edits")
+        reopened.quit()
+        self.command("TeX-edit-extractPDF", name)
+        extracted = "Class notes/Friday's draft(PDF-only).pdf"
+        self.assertIn("After edits", self.command("pdftotext", extracted, "-"))
+
+    def test_01_failed_extraction_never_opens_a_blank_buffer(self):
+        path = self.cwd / "Missing source.pdf"
+        with ZipFile(path, "w") as archive:
+            archive.writestr("main.log", "no source")
+        original = path.read_bytes()
+        with self.assertRaisesRegex(AssertionError, r"status 1.*main\.tex"):
+            self.open_editor(path.name)
+        self.assertEqual(path.read_bytes(), original)
+
     def test_new_document_from_bundled_template_compiles(self):
         with ZipFile(self.template) as archive:
             lines = archive.read("main.tex").decode().splitlines()
         body = lines.index(r"\begin{document}") + 1
-        editor = self.open_editor("fresh.pdf")
+        editor = self.open_editor("fresh copy.pdf")
         editor.press(*([DOWN] * body), "FreshDocument\r", ctrl("s"))
         editor.quit()
         lines.insert(body, "FreshDocument")
-        self.assert_document("fresh.pdf", "\n".join(lines) + "\n", "FreshDocument")
+        self.assert_document("fresh copy.pdf", "\n".join(lines) + "\n", "FreshDocument")
 
     def test_first_save_prompts_for_name_and_creates_readable_document(self):
         # Keep this fixture independent of optional packages in the default preamble.
@@ -72,6 +105,66 @@ class DocumentTests(ProjectTest):
         self.assertIn("paper.pdf", editor.status)
         editor.quit()
         self.assert_document("paper.pdf", article("Draft text"), "Draft text")
+
+    def unnamed_draft(self):
+        target = self.cwd / "Old notes.pdf"
+        target.write_bytes(self.template.read_bytes())
+        with ZipFile(self.template, "w") as archive:
+            archive.writestr("main.tex", article("New"))
+        editor = self.open_editor()
+        editor.press(DOWN, DOWN, END, " draft")
+        return editor, target
+
+    def test_02_declining_overwrite_keeps_draft_for_another_filename(self):
+        editor, target = self.unnamed_draft()
+        original = target.read_bytes()
+        for answer in ("n", "\x1b", "\r"):
+            editor.press(ctrl("s"), target.name, "\r")
+            self.assertIn("Overwrite", editor.message)
+            self.assertIn(target.name, editor.message)
+            self.assertEqual(target.read_bytes(), original)
+            editor.press(answer)
+            self.assertEqual(target.read_bytes(), original)
+            self.assertIn("[No Name]", editor.status)
+            self.assertIn("(modified)", editor.status)
+            self.assertEqual(editor.lines[2], "New draft")
+        editor.press(ctrl("s"), "Other notes.pdf\r")
+        editor.quit()
+        self.assert_document("Other notes.pdf", article("New draft"), "New draft")
+        self.assertEqual(target.read_bytes(), original)
+
+    def test_02_confirmed_overwrite_only_prompts_on_first_save(self):
+        editor, target = self.unnamed_draft()
+        editor.press(ctrl("s"), target.name, "\r")
+        self.assertIn("Overwrite", editor.message)
+        editor.press("y")
+        self.assert_document(target.name, article("New draft"), "New draft")
+        self.assertIn(target.name, editor.status)
+        self.assertNotIn("(modified)", editor.status)
+        editor.press(" revised", ctrl("s"))
+        editor.quit()
+        self.assert_document(target.name, article("New draft revised"), "New draft revised")
+
+    def test_02_failed_replacement_preserves_original_and_unsaved_draft(self):
+        editor, target = self.unnamed_draft()
+        original = target.read_bytes()
+        editor.press("%", ctrl("k"), "missing.svg\r", ctrl("s"), target.name, "\r")
+        self.assertIn("Overwrite", editor.message)
+        editor.press("Y")
+        self.assertIn("Save failed", editor.message)
+        self.assertEqual(target.read_bytes(), original)
+        self.assertIn("[No Name]", editor.status)
+        self.assertIn("(modified)", editor.status)
+        self.assertIn(r"\includesvg{missing.svg}", editor.lines[2])
+
+    def test_02_new_mode_cannot_replace_a_file_that_already_exists(self):
+        # Another process can create this path after the editor checked it.
+        target = self.cwd / "Existing.pdf"
+        original = self.template.read_bytes()
+        target.write_bytes(original)
+        self.command("TeX-edit-compile", "--new", target.name, "",
+                     stdin=article("Draft"), allowed=(1,))
+        self.assertEqual(target.read_bytes(), original)
 
     def test_save_shows_error_context_and_keeps_source_for_repair(self):
         source = article("bad_subscript")
@@ -141,9 +234,9 @@ class DocumentTests(ProjectTest):
 
     def test_make_silent_overwrite(self):
         self.prepare_inputs()
-        (self.cwd / "existing.pdf").write_bytes(b"old")
-        self.assertEqual(self.command("TeX-edit-make", "-s", "existing.pdf"), "")
-        self.assert_document("existing.pdf", article("Original"), "Original")
+        (self.cwd / "existing file.pdf").write_bytes(b"old")
+        self.assertEqual(self.command("TeX-edit-make", "-s", "existing file.pdf"), "")
+        self.assert_document("existing file.pdf", article("Original"), "Original")
 
     def test_tools_report_missing_inputs_without_creating_output(self):
         for tool in ("TeX-edit-compile", "TeX-edit-extractPDF"):

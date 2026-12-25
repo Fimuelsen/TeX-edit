@@ -1,6 +1,6 @@
 #!/bin/bash
-if ! test -a $1; then 
-	echo "Incorrect filename:"  $1 "does not exists." 
+if [[ ! -f $1 ]]; then
+	echo "Incorrect filename: $1 does not exist."
 	exit
 fi
 if test -d /tmp/TeX-edit; then 
@@ -10,7 +10,7 @@ else
 fi
 # The stored PDF also contains the ZIP data. Recompile the embedded source
 # to get a standalone PDF and leave the editable document in place.
-unzip -o $1 -d /tmp/TeX-edit/
+unzip -o -- "$1" -d /tmp/TeX-edit/ || exit 1
 pdflatex --shell-escape -output-directory=/tmp/TeX-edit/ /tmp/TeX-edit/main.tex
 extension="${1##*.}"
 filename="${1%.*}"
