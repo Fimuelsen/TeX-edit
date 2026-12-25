@@ -1,0 +1,22 @@
+name: Regression tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            make g++ libx11-dev python3 xauth xsel xvfb zip unzip poppler-utils \
+            texlive-latex-extra texlive-pictures
+      - run: make test

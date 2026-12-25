@@ -72,6 +72,54 @@ Text in mathmode is always colored green, so if you forget a "$"-sign somwhere, 
 ### Debug
 TeX-editor can help you debug by automatically highlighting the relevant part of the compile error message.
 
+## Running the regression tests
+
+Run `make test` from the repository root. You can run the tests before installing
+TeX-edit. On Ubuntu, install the build and test dependencies with
+
+```sh
+sudo apt-get update
+sudo apt-get install --no-install-recommends \
+  make g++ libx11-dev python3 xauth xsel xvfb zip unzip poppler-utils \
+  texlive-latex-extra texlive-pictures
+make test
+```
+
+GitHub Actions runs the same command on pushes and pull requests. To run just
+the terminal tests or just the document tests, use
+
+```sh
+python3 -B -m unittest -v tests.test_editor
+python3 -B -m unittest -v tests.test_documents
+```
+
+The Python 3.8+ standard library drives the compiled editor through a
+pseudo-terminal. Tests send key sequences and check the screen, cursor, status
+messages and saved files. The clipboard test runs under a private Xvfb display.
+The tests record calls to Inkscape and the PDF viewer without opening windows.
+
+Each test runs in a temporary directory. The test build redirects the hard-coded
+installation and working paths in temporary copies of the editor and shell
+tools. It uses the bundled template and merger, real ZIP tools and pdfLaTeX
+with shell escape disabled and interactive prompts suppressed. The document
+tests check both views of the same file with `pdftotext` and Python's
+`zipfile`, then reopen and edit a saved document.
+
+### Known issues covered by tests
+
+Four tests use `unittest.expectedFailure`. They still run. When a fix makes one
+pass, the suite reports an unexpected success. Remove the corresponding
+decorator with the fix.
+
+- Ctrl-S and `TeX-edit-compile` can each drop an embedded SVG while keeping its
+  name in `figurenames.dat`. Keep a separate copy of figures.
+- Ctrl-X with no selection deletes the previous character.
+- Ctrl-Left and Ctrl-Right mark the document as modified.
+
+With only `main.tex` and `main.pdf`, `TeX-edit-make` can create a valid document
+and return status 1 when cleaning up absent optional files. That test accepts
+either 0 or 1 and verifies the PDF text and embedded source.
+
 ## Installing
 Run setup.sh to compile the source code and setup the necessary system files. 
 ```
