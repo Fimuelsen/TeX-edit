@@ -198,10 +198,10 @@ class EditorTests(ProjectTest):
         self.assertEqual(editor.lines[0], r"\begin{align}")
         self.assertEqual(editor.lines[2], r"\end{align}")
 
-    def test_danish_characters_become_tex(self):
+    def test_danish_characters_stay_utf8(self):
         editor = self.edit("\n")
         editor.press("ÆØÅæøå")
-        self.assertEqual(editor.lines[0], r"{\AE}{\O}{\AA}{\ae}{\o}{\aa}")
+        self.assertEqual(editor.lines[0], "ÆØÅæøå")
 
     def test_highlighting_distinguishes_math_commands_arguments_and_typos(self):
         editor = self.edit(r"plain $x+1$ done \textbf{yes} \typo" + "\n")

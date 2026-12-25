@@ -47,7 +47,7 @@ class ProjectTest(unittest.TestCase):
         build = tempfile.TemporaryDirectory()
         cls.addClassCleanup(build.cleanup)
         cls.bin = Path(build.name).resolve()
-        for name in ("Makefile", "x11paste.c"):
+        for name in ("Makefile", "x11paste.c", "utf8.h"):
             shutil.copyfile(ROOT / name, cls.bin / name)
         stage(ROOT / "TeX-editor.cpp", cls.bin / "TeX-editor.cpp")
         subprocess.run(["make", "-s", "TeX-edit"], cwd=cls.bin, check=True)
@@ -155,7 +155,7 @@ class Editor:
                     f"Editor exited before redraw (status {status}): {output[-400:]!r}")
             output.extend(chunk)
 
-        screen = output.decode(errors="replace").rsplit("\x1b[H", 1)[-1]
+        screen = output.decode().rsplit("\x1b[H", 1)[-1]
         self.raw = screen.split("\r\n")
         self.lines = [re.sub(r"\x1b\[[\d;?]*[a-zA-Z]", "", row) for row in self.raw]
         self.status, self.message = self.lines[-2:]
@@ -167,7 +167,7 @@ class Editor:
     def press(self, *keys):
         # A bytes value represents one escape sequence, a string is typed text.
         for key in keys:
-            strokes = [key] if isinstance(key, bytes) else (bytes([c]) for c in key.encode())
+            strokes = [key] if isinstance(key, bytes) else (c.encode() for c in key)
             for stroke in strokes:
                 os.write(self.master, stroke)
                 self.refresh()

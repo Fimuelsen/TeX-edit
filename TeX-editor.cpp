@@ -26,38 +26,39 @@
 
 // The X11 paste helper shares its display and window with editorPaste().
 #include "x11paste.c"
+#include "utf8.h"
 
 /*** defines ***/
 
 #define TEX_EDITOR_VERSION "0.0.1"
-#define TEX_TAB_STOP 1
 
 // The low five bits of an ASCII letter give its control code (Ctrl-J is LF).
 #define CTRL_KEY(k) ((k) & 0x1f)
 
-// Single bytes keep their terminal values. Codes from 1000 up represent
-// multi-byte escape sequences decoded by editorReadKey().
+// Printable keys carry a Unicode scalar. Keep escape sequences outside
+// that range so a character such as U+03E8 cannot act as an arrow key.
 enum editorKey {
   BACKSPACE = 127,
-  ARROW_LEFT = 1000,
-  ARROW_RIGHT = 1001,
-  ARROW_UP = 1002,
-  ARROW_DOWN = 1003,
-  PAGE_UP = 1004,
-  PAGE_DOWN = 1005,
-  HOME_KEY = 1006,
-  END_KEY = 1007,
-  DEL_KEY = 1008,
-  CTRL_ARROW_LEFT = 1009,
-  CTRL_ARROW_RIGHT = 1010,
-  CTRL_ARROW_UP = 1011,
-  CTRL_ARROW_DOWN = 1012,
-  SHIFT_ARROW_LEFT = 1013,
-  SHIFT_ARROW_RIGHT = 1014,
-  SHIFT_ARROW_UP = 1015,
-  SHIFT_ARROW_DOWN = 1016,
-  CTRL_SHIFT_ARROW_LEFT = 1017,
-  CTRL_SHIFT_ARROW_RIGHT = 1018
+  ARROW_LEFT = 0x110000,
+  ARROW_RIGHT,
+  ARROW_UP,
+  ARROW_DOWN,
+  PAGE_UP,
+  PAGE_DOWN,
+  HOME_KEY,
+  END_KEY,
+  DEL_KEY,
+  CTRL_ARROW_LEFT,
+  CTRL_ARROW_RIGHT,
+  CTRL_ARROW_UP,
+  CTRL_ARROW_DOWN,
+  SHIFT_ARROW_LEFT,
+  SHIFT_ARROW_RIGHT,
+  SHIFT_ARROW_UP,
+  SHIFT_ARROW_DOWN,
+  CTRL_SHIFT_ARROW_LEFT,
+  CTRL_SHIFT_ARROW_RIGHT,
+  INVALID_UTF8
 };
 
 enum editorHighlight {
@@ -78,7 +79,7 @@ enum editorHighlight {
 typedef struct erow {
   int idx;
   int size;   // Source length in bytes.
-  int rsize;  // Length after tab expansion.
+  int rsize;  // Render length in bytes, independent of display width.
   char *chars;
   char *render;
   unsigned char *hl;
@@ -97,35 +98,31 @@ struct snipp {
 struct editorConfig {
   // Positions are zero-based. cy == numrows is the empty line past EOF.
   int cx, cy;  // Byte offset within the source line and its row index.
-  int rx;      // Cursor column after tab expansion.
+  int rx;      // Cursor column in terminal cells.
   int rowoff;  // First visible document row.
   int coloff;  // First visible rendered column.
   int screenrows;  // Text area, excluding the status and message bars.
   int screencols;
   int numrows;
+  size_t rowCapacity;
   erow *row;
   int dirty;       // Nonzero after edits. Loading or saving resets it.
   char *filename;  // Path to the combined PDF, or NULL until the first save.
-  char statusmsg[80];
+  char statusmsg[512];
   time_t statusmsg_time;
   struct termios orig_termios;
 };
 
 struct editorConfig E;
 
-// H holds the active selection. Only copy and cut publish it to X11.
-// chars stays in reading order, with CR for each selected line break.
-// hx and hy track positions in the order the selection grew, so reversing
-// direction drops the most recently highlighted position from the display.
-struct highlightClipBoard {
-  char* chars;
-  int size;  // Includes the terminating NUL. An empty selection has size 1.
-  int* hx;
-  int* hy;
-  int dir;   // Positive to the left of the anchor, negative to the right.
+// A selection is the half-open range between the anchor and the cursor.
+// Both endpoints are byte offsets on complete grapheme boundaries.
+struct Position {
+  int row, byte;
 };
 
-struct highlightClipBoard H;
+static Position anchor;
+static bool selecting;
 
 /*** prototypes ***/
 
@@ -165,8 +162,8 @@ void enableRawMode() {
   raw.c_oflag &= ~(OPOST);
   raw.c_cflag |= (CS8);
   raw.c_lflag &= ~(ECHO | ICANON | IEXTEN | ISIG);
-  // A read times out after 0.1 seconds. editorReadKey retries the first
-  // byte, but a timeout after ESC lets a lone Escape cancel a prompt.
+  // Wait through timeouts between UTF-8 bytes. Only escape sequences
+  // time out after 0.1 seconds so a lone Escape can cancel a prompt.
   raw.c_cc[VMIN] = 0;
   raw.c_cc[VTIME] = 1;
 
@@ -175,11 +172,35 @@ void enableRawMode() {
  }
 }
 
+static unsigned char readByte() {
+  unsigned char byte;
+  while (true) {
+    ssize_t n = read(STDIN_FILENO, &byte, 1);
+    if (n == 1) break;
+    if (n < 0 && errno != EAGAIN && errno != EINTR) die("read");
+  }
+  return byte;
+}
+
 int editorReadKey() {
-  int nread;
-  char c;
-  while ((nread = read(STDIN_FILENO, &c, 1)) != 1) {
-    if (nread == -1 && errno != EAGAIN) die("read");
+  static int pending = -1;
+  int c = pending >= 0 ? pending : readByte();
+  pending = -1;
+  if (c >= 128) {
+    if (c < 0xc2 || c > 0xf4) return INVALID_UTF8;
+    int len = c < 0xe0 ? 2 : c < 0xf0 ? 3 : 4;
+    char bytes[4] = {(char)c};
+    for (int i = 1; i < len; ++i) {
+      int byte = readByte();
+      if ((byte & 0xc0) != 0x80) {
+        pending = byte;  // A malformed prefix must not consume the next key.
+        return INVALID_UTF8;
+      }
+      bytes[i] = (char)byte;
+    }
+    int32_t cp;
+    if (utf8::decode(bytes, len, &cp) != len) return INVALID_UTF8;
+    return cp;
   }
 
   if (c == '\x1b') {
@@ -270,78 +291,26 @@ int getWindowSize(int *rows, int *cols) {
 
 /*** text selection ***/
 
-void highlightInsertCharFront(char c) {
-  if (H.size < 0 || H.dir < 0) {
-    editorSetStatusMessage("An error has occured inside highlightInsertCharFront");
-    return;
-  }
-
-  H.chars = (char*)realloc(H.chars, sizeof(char) * (H.size + 1));
-  memmove(&H.chars[1], &H.chars[0], H.size);
-  H.chars[0] = c;
-
-  if (H.size > 0) {
-  H.hx = (int*)realloc(H.hx, sizeof(int) * (H.size));
-  H.hx[H.size-1] = E.cx-1;
-  H.hy = (int*)realloc(H.hy, sizeof(int) * (H.size));
-  H.hy[H.size-1] = E.cy;
-  }
-
-  H.size++;
-  H.dir++;
-}
-
-void highlightRemoveCharFromFront() {
-  memmove(&H.chars[0], &H.chars[1], H.size);
-  H.size -= 1;
-  H.dir -= 1;
-}
-
-void highlightRemoveCharFromBack() {
-  H.chars[H.size-2] = '\0';
-  H.size -= 1;
-  H.dir++;
-}
-
-
-void highlightInsertCharBack(char c) {
-  if (H.size < 1 || H.dir > 0) {
-    editorSetStatusMessage("An error has occured inside highlightInsertCharBack");
-    return;
-  }
-  H.chars = (char*)realloc(H.chars, sizeof(char) * (H.size + 1));
-  H.chars[H.size-1] = c;
-  H.chars[H.size] = '\0';
-
-  H.hx = (int*)realloc(H.hx, sizeof(int) * (H.size));
-  H.hx[H.size-1] = E.cx;
-  H.hy = (int*)realloc(H.hy, sizeof(int) * (H.size));
-  H.hy[H.size-1] = E.cy;
-
-
-  H.size++;
-  H.dir -= 1;
-}
-
 void clearHighlight() {
-  H.size = 0;
-  H.dir = 0;
-  highlightInsertCharFront('\0');
-  H.dir = 0;
-  H.hx = NULL;
-  H.hy = NULL;
+  selecting = false;
 }
 
-int highlightMark(int ry, int rx){
-  if (H.hx == NULL || H.hy == NULL) {
-    return 0;
-  }
-  for (int i = 0; i < H.size-1; i++) {
-    if (H.hx[i] == rx && H.hy[i] == ry) {
-      return 1;
-    }
-  }
-  return 0;
+static bool before(Position a, Position b) {
+  return a.row < b.row || (a.row == b.row && a.byte < b.byte);
+}
+
+static bool selection(Position &start, Position &end) {
+  if (!selecting || (anchor.row == E.cy && anchor.byte == E.cx)) return false;
+  Position cursor = {E.cy, E.cx};
+  bool forward = before(anchor, cursor);
+  start = forward ? anchor : cursor;
+  end = forward ? cursor : anchor;
+  return true;
+}
+
+static bool highlightMark(int row, int byte) {
+  Position start, end, here = {row, byte};
+  return selection(start, end) && !before(here, start) && before(here, end);
 }
 
 /*** snippets and auto-complete ***/
@@ -367,11 +336,11 @@ struct snipp key_commands = {
 };
 
 int is_separator(int c) {
-  return isspace(c) || c == '\0' || strchr(",.()+-/=~%<>[];", c) != NULL;
+  return isspace((unsigned char)c) || c == '\0' || strchr(",.()+-/=~%<>[];", c) != NULL;
 }
 
 int is_end_of_word(int c){
-  return isspace(c) || c == '\0' || strchr("\\_.,()+-/*=^|~%<>[]:;!$&{}/?", c) != NULL;
+  return isspace((unsigned char)c) || c == '\0' || strchr("\\_.,()+-/*=^|~%<>[]:;!$&{}/?", c) != NULL;
 }
 
 // Work from a copy of the match. Each simulated keystroke can run
@@ -384,13 +353,12 @@ void autoComplete(snipp snippet){
   E.statusmsg_time = time(NULL) - 5;
 }
 
-void detectSnippet(erow* row){
+void detectSnippet() {
   key_commands.canAutoComplete = 0;
   // Expire the previous suggestion immediately using the message bar timeout.
   E.statusmsg_time = time(NULL) - 5;
-  if (E.cx == 0) {
-    return;
-  }
+  if (E.cx == 0 || E.cy >= E.numrows) return;
+  erow *row = &E.row[E.cy];
   int i = E.cx;
 
   int len_of_word = 0;
@@ -424,64 +392,6 @@ void detectSnippet(erow* row){
       key_commands.canAutoComplete = 1;
       key_commands.idword = j-1;
       key_commands.idchr = len_of_word;
-    }
-  }
-}
-
-// The \be expansion creates a pair of empty environment names. When an
-// edit leaves the cursor just before the closing brace of \begin{...},
-// mirror it in the first \end{ found from this row onward. The search
-// assumes there are no nested environments between the two commands.
-void duplicateChar(int c, void (*action)(erow*, int, int)) {
-  erow* row = &E.row[E.cy];
-  int i = E.cx;
-  if (row->render[i] == '}') {
-    while (i > 0) {
-      i -= 1;
-      if (is_separator(row->render[i]) || row->render[i] == '\\') {
-        break;
-      }
-    }
-    if (row->render[i] == '\\' && row->render[i+1] == 'b' && row->render[i+2] == 'e'
-        && row->render[i+3] == 'g' && row->render[i+4] == 'i'
-        && row->render[i+5] == 'n' && row->render[i+6] == '{') {
-      for (int j = E.cy; j < E.numrows; j++) {
-        erow *searchrow = &E.row[j];
-        char *match = strstr(searchrow->render, "\\end{");
-        if (match) {
-          // Subtract 7 bytes for "\begin{" and add 5 for "\end{".
-          // Subtract one more because E.cx is past the inserted byte.
-          action(searchrow, match - searchrow->render + E.cx -7 + 4 - i, c);
-          break;
-        }
-      }
-    }
-  }
-}
-
-void duplicateDelete(void (*action)(erow*, int)) {
-  erow* row = &E.row[E.cy];
-  int i = E.cx;
-  if (row->render[i] == '}') {
-    while (i > 0) {
-      i -= 1;
-      if (is_separator(row->render[i]) || row->render[i] == '\\') {
-        break;
-      }
-    }
-    if (row->render[i] == '\\' && row->render[i+1] == 'b' && row->render[i+2] == 'e'
-        && row->render[i+3] == 'g' && row->render[i+4] == 'i'
-        && row->render[i+5] == 'n' && row->render[i+6] == '{') {
-      for (int j = E.cy; j < E.numrows; j++) {
-        erow *searchrow = &E.row[j];
-        char *match = strstr(searchrow->render, "\\end{");
-        if (match) {
-          editorSetStatusMessage("Test");
-          // Backspace already moved E.cx to the offset of the deleted byte.
-          action(searchrow, match - searchrow->render + E.cx -7 + 5 - i);
-          break;
-        }
-      }
     }
   }
 }
@@ -542,7 +452,7 @@ void spellCheck() {
 }
 
 int is_end_of_command(int c) {
-  return isspace(c) || c == '\0' || strchr("_{}()[]%", c) != NULL;
+  return isspace((unsigned char)c) || c == '\0' || strchr("_{}()[]%", c) != NULL;
 }
 
 int is_bracket(int c) {
@@ -551,7 +461,7 @@ int is_bracket(int c) {
 
 static void highlightRow(erow *row) {
   row->hl = (unsigned char*)realloc(row->hl, row->rsize);
-  memset(row->hl, HL_NORMAL, row->rsize);
+  if (row->rsize) memset(row->hl, HL_NORMAL, row->rsize);
 
   int in_mathmode = 0;
   int in_displaymode = 0;
@@ -631,7 +541,7 @@ static void highlightRow(erow *row) {
         row->hl[i] = HL_ALIGN;
       }
     } else {
-      if (c == (char)'}' && i < 14) {
+      if (c == (char)'}' && i >= 12) {
         if (row->render[i-1] == 'n' && row->render[i-2] == 'g' && row->render[i-3] == 'i' &&
             row->render[i-4] == 'l' && row->render[i-5] == 'a' && row->render[i-6] == '{' &&
             row->render[i-7] == 'n' && row->render[i-8] == 'i' && row->render[i-9] == 'g' &&
@@ -670,7 +580,7 @@ static void highlightRow(erow *row) {
         row->hl[i] = HL_ALIGN;
       }
     } else {
-      if (c == (char)'}' && i < 15) {
+      if (c == (char)'}' && i >= 13) {
         if (row->render[i-1] == '*' && row->render[i-2] == 'n' && row->render[i-3] == 'g' && row->render[i-4] == 'i' &&
             row->render[i-5] == 'l' && row->render[i-6] == 'a' && row->render[i-7] == '{' &&
             row->render[i-8] == 'n' && row->render[i-9] == 'i' && row->render[i-10] == 'g' &&
@@ -760,38 +670,34 @@ int editorSyntaxToColor(int hl) {
 
 /*** row operations ***/
 
-int editorRowCxToRx(erow *row, int cx) {
-  int rx = 0;
-  int j;
-  for (j = 0; j < cx; j++) {
-    if (row->chars[j] == '\t')
-      rx += (TEX_TAB_STOP - 1) - (rx % TEX_TAB_STOP);
-    rx++;
+static int cursorColumn() {
+  return E.cy < E.numrows ? utf8::columns(E.row[E.cy].chars, E.cx) : 0;
+}
+
+static void moveToRow(int target) {
+  int col = cursorColumn();
+  E.cy = target < 0 ? 0 : target > E.numrows ? E.numrows : target;
+  E.cx = E.cy < E.numrows
+      ? utf8::byteAtColumn(E.row[E.cy].chars, E.row[E.cy].size, col) : 0;
+}
+
+static void snapCursor() {
+  if (E.cy < E.numrows) {
+    erow *row = &E.row[E.cy];
+    E.cx = utf8::ceilBoundary(row->chars, row->size, E.cx);
   }
-  return rx;
 }
 
 void editorUpdateRow(erow *row) {
-  int tabs = 0;
-  int j;
-  for (j = 0; j < row->size; j++)
-    if (row->chars[j] == '\t') tabs++;
-
+  // A tab renders as one space. Byte offsets therefore match in both
+  // buffers, even when a glyph occupies multiple bytes or terminal cells.
   free(row->render);
-  row->render = (char*)malloc(row->size + tabs*(TEX_TAB_STOP - 1) + 1);
-
-  int idx = 0;
-  for (j = 0; j < row->size; j++) {
-    if (row->chars[j] == '\t') {
-      row->render[idx++] = ' ';
-      while (idx % TEX_TAB_STOP != 0) row->render[idx++] = ' ';
-    } else {
-      row->render[idx++] = row->chars[j];
-    }
-  }
-  row->render[idx] = '\0';
-  row->rsize = idx;
-
+  row->render = (char*)malloc(row->size + 1);
+  if (!row->render) die("malloc");
+  memcpy(row->render, row->chars, row->size + 1);
+  for (int j = 0; j < row->size; ++j)
+    if (row->render[j] == '\t') row->render[j] = ' ';
+  row->rsize = row->size;
   editorUpdateSyntax(row->idx);
 }
 
@@ -800,7 +706,13 @@ void editorUpdateRow(erow *row) {
 void editorInsertRow(int at, char *s, size_t len) {
   if (at < 0 || at > E.numrows) return;
 
-  E.row = (erow*)realloc(E.row, sizeof(erow) * (E.numrows + 1));
+  // Loading and pasting add one line at a time. Avoid copying the entire
+  // array for every line when the allocator cannot extend it in place.
+  if ((size_t)E.numrows == E.rowCapacity) {
+    E.rowCapacity = E.rowCapacity ? 2 * E.rowCapacity : 64;
+    E.row = (erow*)realloc(E.row, sizeof(erow) * E.rowCapacity);
+    if (!E.row) die("realloc");
+  }
   memmove(&E.row[at + 1], &E.row[at], sizeof(erow) * (E.numrows - at));
   for (int j = at + 1; j <= E.numrows; j++) E.row[j].idx++;
 
@@ -847,30 +759,51 @@ static void editorRowInsertString(erow *row, int at, const char *text, size_t le
   E.dirty++;
 }
 
-void editorRowInsertChar(erow *row, int at, int c) {
-  char ch = c;
-  editorRowInsertString(row, at, &ch, 1);
-}
-
-void editorRowDelChar(erow *row, int at) {
-  if (at < 0 || at >= row->size) return;
-  memmove(&row->chars[at], &row->chars[at + 1], row->size - at);
-  row->size--;
+static void eraseBytes(erow *row, int start, int end) {
+  memmove(row->chars + start, row->chars + end, row->size - end + 1);
+  row->size -= end - start;
   editorUpdateRow(row);
   E.dirty++;
 }
 
-
 /*** editor operations ***/
 
-void editorInsertChar(int c) {
-  // The cursor can move past the last row before any text exists there.
-  if (E.cy == E.numrows) {
-    editorInsertRow(E.numrows, (char*)"", 0);
+// Mirror an edit at the end of a \begin name in its \end counterpart.
+// Only touch a matching name prefix and a complete character boundary.
+static void mirrorEdit(int at, const char *insert, int len) {
+  erow *row = &E.row[E.cy];
+  if (row->chars[E.cx] != '}') return;
+  int i = at;
+  while (i > 0 && !is_separator(row->chars[i-1]) && row->chars[i-1] != '\\') --i;
+  if (!i || strncmp(row->chars + i - 1, "\\begin{", 7) != 0) return;
+  int prefix = at - (i + 6);
+  if (prefix < 0) return;
+  for (int j = E.cy; j < E.numrows; ++j) {
+    erow *other = &E.row[j];
+    char *match = strstr(other->chars, "\\end{");
+    if (!match) continue;
+    int offset = (match - other->chars) + 5 + prefix;
+    if (offset >= other->size || memcmp(match + 5, row->chars + i + 6, prefix) ||
+        utf8::ceilBoundary(other->chars, other->size, offset) != offset) return;
+    if (insert && other->chars[offset] == '}')
+      editorRowInsertString(other, offset, insert, len);
+    else if (!insert && other->chars[offset] != '}') {
+      int end = utf8::next(other->chars, other->size, offset);
+      if (other->chars[end] == '}') eraseBytes(other, offset, end);
+    }
+    return;
   }
-  editorRowInsertChar(&E.row[E.cy], E.cx, c);
-  E.cx++;
-  duplicateChar(c, editorRowInsertChar);
+}
+
+void editorInsertChar(int c) {
+  if (E.cy == E.numrows) editorInsertRow(E.numrows, (char*)"", 0);
+  char bytes[4];
+  int len = utf8::encode(c, bytes);
+  int at = E.cx;
+  editorRowInsertString(&E.row[E.cy], at, bytes, len);
+  E.cx += len;
+  mirrorEdit(at, bytes, len);
+  snapCursor();
 }
 
 void editorInsertNewline() {
@@ -907,12 +840,12 @@ static void editorInsertText(const char *text) {
       editorInsertNewline();
     }
   }
+  snapCursor();
   clearHighlight();
   spellCheck();
   editorSetStatusMessage("");
   // Only a subsequent keyboard Tab may accept a suggestion at the new cursor.
-  if (E.cy < E.numrows) detectSnippet(&E.row[E.cy]);
-  else key_commands.canAutoComplete = 0;
+  detectSnippet();
 }
 
 void editorDelChar() {
@@ -920,17 +853,38 @@ void editorDelChar() {
   if (E.cx == 0 && E.cy == 0) return;
   erow *row = &E.row[E.cy];
   if (E.cx > 0) {
-    editorRowDelChar(row, E.cx - 1);
-    E.cx--;
+    int end = E.cx;
+    E.cx = utf8::previous(row->chars, end);
+    eraseBytes(row, E.cx, end);
+    mirrorEdit(E.cx, NULL, 0);
   } else {
-    // At column zero, Backspace joins the lines. Keep the cursor at the join.
     E.cx = E.row[E.cy - 1].size;
     editorRowInsertString(&E.row[E.cy - 1], E.cx, row->chars, row->size);
     editorDelRow(E.cy);
     E.cy--;
   }
-  duplicateDelete(editorRowDelChar);
+  snapCursor();
+}
 
+// Delete the original byte range in one splice. Repeated Backspace could
+// merge combining marks across the cut and then remove unselected text.
+static void eraseSelection(Position start, Position end) {
+  E.cy = start.row;
+  E.cx = start.byte;
+  erow *first = &E.row[start.row];
+  if (end.row == E.numrows && !start.byte) {
+    while (E.numrows > start.row) editorDelRow(E.numrows - 1);
+  } else if (start.row == end.row) {
+    eraseBytes(first, start.byte, end.byte);
+  } else {
+    eraseBytes(first, start.byte, first->size);
+    if (end.row < E.numrows) {
+      erow *last = &E.row[end.row];
+      editorRowInsertString(first, start.byte, last->chars + end.byte, last->size - end.byte);
+    }
+    for (int y = end.row; y > start.row; --y) editorDelRow(y);
+  }
+  snapCursor();
 }
 
 /*** file i/o ***/
@@ -1040,10 +994,21 @@ static bool editorOpen(const char *filename) {
   return true;
 }
 
+static void readTeXLog(FILE *fp, bool saved = true);
+
 // Ctrl-E rebuilds the last saved source. Unsaved edits stay in E.row.
 void compileOnly() {
-  if (!runTool(NULL, NULL, "TeX-edit-compile", E.filename))
+  if (!runTool(NULL, NULL, "TeX-edit-compile", E.filename)) {
     editorSetStatusMessage("Recompile failed.");
+    return;
+  }
+  FILE *log = archiveMember(E.filename, "main.log");
+  if (log) {
+    readTeXLog(log);
+    fclose(log);
+  } else {
+    editorSetStatusMessage("Cannot read main.log.");
+  }
 }
 
 // Ctrl-L starts at the first TeX error in the archived log. Each key
@@ -1058,11 +1023,13 @@ void viewTeXLog() {
   size_t linecap = 0;
   ssize_t linelen;
   while ((linelen = getline(&line, &linecap, fp)) != -1) {
-    if (line[0] == '!') {
+    line[strcspn(line, "\r\n")] = '\0';
+    if (line[0] == '!' || !strncmp(line, "Missing character:", 18)) {
       editorSetStatusMessage("%s", line);
       editorRefreshScreen();
       int c = editorReadKey();
       while ((linelen = getline(&line, &linecap, fp)) != -1 && c != 13) {
+        line[strcspn(line, "\r\n")] = '\0';
         editorSetStatusMessage("%s", line);
         editorRefreshScreen();
         c = editorReadKey();
@@ -1079,66 +1046,51 @@ void viewTeXLog() {
   return;
 }
 
-// After Ctrl-S, summarise the first recognised diagnostic in the message
-// bar. TeX often prints the relevant source context on the next line.
-void readTeXLog(FILE *fp) {
+// The document's packages and fonts decide what pdfLaTeX can typeset.
+// Prefer an actual Unicode error over earlier warnings and include TeX's
+// source line if available. A successful archive write can still have errors.
+static void readTeXLog(FILE *fp, bool saved) {
   char *line = NULL;
-  char *line2 = NULL;
-  size_t linecap = 0;
-  ssize_t linelen;
-  ssize_t linelen2;
-  while ((linelen = getline(&line, &linecap, fp)) != -1) {
-    if (strncmp(line, "LaTeX Warning: ", 14) == 0) {
-      line[linelen - 1] = '\0';
-      editorSetStatusMessage("%s", line);
-      free(line);
-      return;
+  size_t cap = 0;
+  char problem[256] = "", warning[256] = "", unicode[128] = "";
+  bool context = false;
+  int number = 0;
+  while (getline(&line, &cap, fp) != -1) {
+    line[strcspn(line, "\r\n")] = '\0';
+    if (*unicode) {
+      if (sscanf(line, "l.%d", &number) == 1 || line[0] == '!') break;
+      continue;
     }
-    if (strncmp(line, "! Missing ", 9) == 0) {
-      line[linelen - 1] = ' ';
-      if ((linelen2 = getline(&line2, &linecap, fp)) != -1) {
-        line2[linelen2 - 1] = '\0';
-        strcat(line, line2);
-        editorSetStatusMessage("%s", line);
-      } else {
-              editorSetStatusMessage("Unknown Compiler Error");
-      }
-      free(line);
-      return;
-    }
-    if (strncmp(line, "! Extra ", 7) == 0) {
-      line[linelen - 1] = ' ';
-      if ((linelen2 = getline(&line2, &linecap, fp)) != -1) {
-        line2[linelen2 - 1] = '\0';
-        strcat(line, line2);
-        editorSetStatusMessage("%s", line);
-      } else {
-        editorSetStatusMessage("Unknown Compiler Error");
-      }
-      free(line);
-      return;
-    }
-    if (strncmp(line, "! Emergency stop.", 14) == 0) {
-      line[linelen - 1] = ' ';
-      if ((linelen2 = getline(&line2, &linecap, fp)) != -1) {
-        line2[linelen2 - 1] = '\0';
-        strcat(line, line2);
-        editorSetStatusMessage("%s", line);
-    } else {
-      editorSetStatusMessage("Unknown Compiler Error");
-    }
-      free(line);
-      return;
-    }
-    if (strncmp(line, "!  ==> Fatal error occurred, no output PDF file produced!", 30) == 0) {
-      line[linelen - 1] = '\0';
-      editorSetStatusMessage("%s", line);
-      free(line);
-      return;
+    const char *character = strstr(line, "Unicode character ");
+    if (line[0] == '!' && character) {
+      snprintf(unicode, sizeof(unicode), "%s", character + strlen("Unicode character "));
+    } else if (context) {
+      size_t used = strlen(problem);
+      snprintf(problem + used, sizeof(problem) - used, " %s", line);
+      context = false;
+    } else if (!strncmp(line, "Missing character:", 18)) {
+      snprintf(problem, sizeof(problem), "%s", line);
+    } else if (line[0] == '!' && !*problem) {
+      snprintf(problem, sizeof(problem), "%s", line);
+      context = !strncmp(line, "! Missing ", 10) || !strncmp(line, "! Extra ", 8) ||
+                !strncmp(line, "! Emergency stop.", 17);
+    } else if (!*warning && !strncmp(line, "LaTeX Warning:", 14)) {
+      snprintf(warning, sizeof(warning), "%s", line);
     }
   }
-  editorSetStatusMessage("Compiled succesfully.");
   free(line);
+  const char *prefix = saved ? "" : "Save failed. ";
+  if (*unicode && number)
+    editorSetStatusMessage("%spdfLaTeX: unsupported %s on line %d.%s",
+                           prefix, unicode, number, saved ? " Ctrl-L for log." : "");
+  else if (*unicode)
+    editorSetStatusMessage("%spdfLaTeX: unsupported %s.", prefix, unicode);
+  else if (!saved)
+    editorSetStatusMessage("Save failed. Check the compiler, figures and output path.");
+  else if (*problem || *warning)
+    editorSetStatusMessage("%s", *problem ? problem : warning);
+  else
+    editorSetStatusMessage("Compiled successfully.");
 }
 
 // TeX-edit-compile reads main.tex on stdin and returns main.log on stdout.
@@ -1210,7 +1162,12 @@ void editorSave() {
     readTeXLog(log);
   } else {
     if (!E.filename) free(filename);
-    editorSetStatusMessage("Save failed. Check the compiler, figures and output path.");
+    if (log) {
+      rewind(log);
+      readTeXLog(log, false);
+    } else {
+      editorSetStatusMessage("Save failed. Check the compiler, figures and output path.");
+    }
   }
   if (source) fclose(source);
   if (log) fclose(log);
@@ -1301,10 +1258,7 @@ void abFree(struct abuf *ab) {
 // Shift the viewport just enough to keep the cursor visible. Use the
 // rendered column for horizontal scrolling so tabs count at display width.
 void editorScroll() {
-  E.rx = 0;
-  if (E.cy < E.numrows) {
-    E.rx = editorRowCxToRx(&E.row[E.cy], E.cx);
-  }
+  E.rx = cursorColumn();
 
   if (E.cy < E.rowoff) {
     E.rowoff = E.cy;
@@ -1341,63 +1295,46 @@ void editorDrawRows(struct abuf *ab) {
         abAppend(ab, "~", 1);
       }
     } else {
-      int len = E.row[filerow].rsize - E.coloff;
-      if (len < 0) len = 0;
-      if (len > E.screencols) len = E.screencols;
-      char *c = &E.row[filerow].render[E.coloff];
-      unsigned char *hl = &E.row[filerow].hl[E.coloff];
-      // Reverse video marks selected cells. Resetting it also clears the
-      // foreground colour, so restore that colour before drawing more text.
-      int current_color = -1;
-      int j;
-      for (j = 0; j < len; j++) {
-        if (iscntrl(c[j])) {
-          char sym = (c[j] <= 26) ? '@' + c[j] : '?';
-          abAppend(ab, "\x1b[7m", 4);
+      erow *row = &E.row[filerow];
+      int col = 0, currentColor = 39;
+      for (int i = 0; i < row->size;) {
+        int start = i, width;
+        i = utf8::next(row->chars, row->size, start, &width);
+        int left = col;
+        col += width;
+        if (left < E.coloff) {
+          // A wide glyph straddling the left edge leaves one blank cell.
+          if (col > E.coloff) abAppend(ab, " ", 1);
+          continue;
+        }
+        if (col > E.coloff + E.screencols) break;
+
+        // Syntax is indexed by byte. Emit one style for the whole cluster,
+        // never an ANSI escape between its bytes or combining marks.
+        int hl = row->hl[start];
+        int color = hl == HL_NORMAL ? 39 : editorSyntaxToColor(hl);
+        if (color != currentColor) {
+          char buf[16];
+          int n = snprintf(buf, sizeof(buf), "\x1b[%dm", color);
+          abAppend(ab, buf, n);
+          currentColor = color;
+        }
+        const char *text = row->render + start;
+        unsigned char c = *text;
+        bool control = c < 32 || c == 127;
+        bool reverse = control || highlightMark(filerow, start);
+        if (reverse) abAppend(ab, "\x1b[7m", 4);
+        if (control) {
+          char sym = c <= 26 ? '@' + c : '?';
           abAppend(ab, &sym, 1);
-          abAppend(ab, "\x1b[m", 3);
-          if (current_color != -1) {
-            char buf[16];
-            int clen = snprintf(buf, sizeof(buf), "\x1b[%dm", current_color);
-            abAppend(ab, buf, clen);
-          }
-        } else if (hl[j] == HL_NORMAL) {
-          if (current_color != -1) {
-            abAppend(ab, "\x1b[39m", 5);
-            current_color = -1;
-          }
-          if (highlightMark(filerow, E.coloff + j) ) {
-            abAppend(ab, "\x1b[7m", 4);
-            abAppend(ab, &c[j], 1);
-            abAppend(ab, "\x1b[m", 3);
-            if (current_color != -1) {
-              char buf[16];
-              int clen = snprintf(buf, sizeof(buf), "\x1b[%dm", current_color);
-              abAppend(ab, buf, clen);
-            }
-          } else {
-            abAppend(ab, &c[j], 1);
-          }
+        } else if (c >= 128 && i == start + 1) {
+          abAppend(ab, "\xef\xbf\xbd", 3);
         } else {
-          int color = editorSyntaxToColor(hl[j]);
-          if (color != current_color) {
-            current_color = color;
-            char buf[16];
-            int clen = snprintf(buf, sizeof(buf), "\x1b[%dm", color);
-            abAppend(ab, buf, clen);
-          }
-          if (highlightMark(filerow, E.coloff + j) ) {
-            abAppend(ab, "\x1b[7m", 4);
-            abAppend(ab, &c[j], 1);
-            abAppend(ab, "\x1b[m", 3);
-            if (current_color != -1) {
-              char buf[16];
-              int clen = snprintf(buf, sizeof(buf), "\x1b[%dm", current_color);
-              abAppend(ab, buf, clen);
-            }
-          } else {
-            abAppend(ab, &c[j], 1);
-          }
+          abAppend(ab, text, i - start);
+        }
+        if (reverse) {
+          abAppend(ab, "\x1b[m", 3);
+          currentColor = 39;
         }
       }
       abAppend(ab, "\x1b[39m", 5);
@@ -1408,24 +1345,41 @@ void editorDrawRows(struct abuf *ab) {
   }
 }
 
+// Filenames and log messages can contain arbitrary or truncated bytes.
+// Clip in cells and never send a partial sequence or raw escape to the TTY.
+static int appendLabel(struct abuf *ab, const char *s, int limit) {
+  int len = strlen(s), col = 0;
+  for (int i = 0; i < len;) {
+    int width;
+    int end = utf8::next(s, len, i, &width);
+    if (col + width > limit) break;
+    unsigned char c = s[i];
+    if (c < 32 || c == 127 || (c >= 128 && end == i + 1))
+      abAppend(ab, "?", 1);
+    else
+      abAppend(ab, s + i, end - i);
+    col += width;
+    i = end;
+  }
+  return col;
+}
+
 void editorDrawStatusBar(struct abuf *ab) {
   abAppend(ab, "\x1b[7m", 4);
+  int len = appendLabel(ab, E.filename ? E.filename : "[No Name]",
+                        E.screencols < 20 ? E.screencols : 20);
   char status[80], rstatus[80];
-  int len = snprintf(status, sizeof(status), "%.20s - %d lines %s",
-    E.filename ? E.filename : "[No Name]", E.numrows,
-    E.dirty ? "(modified)" : "");
-  int rlen = snprintf(rstatus, sizeof(rstatus), "%d/%d",
-    E.cy + 1, E.numrows);
-  if (len > E.screencols) len = E.screencols;
-  abAppend(ab, status, len);
+  snprintf(status, sizeof(status), " - %d lines %s", E.numrows,
+           E.dirty ? "(modified)" : "");
+  len += appendLabel(ab, status, E.screencols - len);
+  int rlen = snprintf(rstatus, sizeof(rstatus), "%d/%d", E.cy + 1, E.numrows);
   while (len < E.screencols) {
     if (E.screencols - len == rlen) {
       abAppend(ab, rstatus, rlen);
       break;
-    } else {
-      abAppend(ab, " ", 1);
-      len++;
     }
+    abAppend(ab, " ", 1);
+    ++len;
   }
   abAppend(ab, "\x1b[m", 3);
   abAppend(ab, "\r\n", 2);
@@ -1433,10 +1387,8 @@ void editorDrawStatusBar(struct abuf *ab) {
 
 void editorDrawMessageBar(struct abuf *ab) {
   abAppend(ab, "\x1b[K", 3);
-  int msglen = strlen(E.statusmsg);
-  if (msglen > E.screencols) msglen = E.screencols;
-  if (msglen && time(NULL) - E.statusmsg_time < 5)
-    abAppend(ab, E.statusmsg, msglen);
+  if (time(NULL) - E.statusmsg_time < 5)
+    appendLabel(ab, E.statusmsg, E.screencols);
 }
 
 void editorRefreshScreen() {
@@ -1492,18 +1444,23 @@ void editorPaste() {
     return;
   }
 
-  editorInsertText(text);
+  if (utf8::valid(text, strlen(text))) editorInsertText(text);
+  else editorSetStatusMessage("Clipboard is not valid UTF-8. Paste cancelled.");
   free(text);
 }
 
-static bool editorCopy(const char *chars) {
+static bool editorCopy(Position start, Position end) {
   // Stage the selection before launching xsel. If xsel exits early (e.g.
   // without a display), a broken pipe cannot kill the editor mid-cut.
   FILE *input = tmpfile();
   bool copied = false;
   if (input) {
-    for (const char *p = chars; *p; ++p) {
-      if (fputc(*p == '\r' ? '\n' : *p, input) == EOF) break;
+    for (int y = start.row; y <= end.row && y < E.numrows; ++y) {
+      erow *row = &E.row[y];
+      int from = y == start.row ? start.byte : 0;
+      int to = y == end.row ? end.byte : row->size;
+      fwrite(row->chars + from, 1, to - from, input);
+      if (y < end.row) fputc('\n', input);
     }
     copied = !ferror(input) && fflush(input) == 0 && fseek(input, 0, SEEK_SET) == 0 &&
              runTool(input, NULL, "xsel", "--clipboard", "--input");
@@ -1532,7 +1489,8 @@ char *editorPrompt(const char *prompt, const char *(*validate)(const char *)) {
     int c = editorReadKey();
     error = NULL;
     if (c == DEL_KEY || c == CTRL_KEY('h') || c == BACKSPACE) {
-      if (buflen != 0) buf[--buflen] = '\0';
+      buflen = utf8::previous(buf, buflen);
+      buf[buflen] = '\0';
     } else if (c == '\x1b') {
       editorSetStatusMessage("");
       free(buf);
@@ -1542,13 +1500,13 @@ char *editorPrompt(const char *prompt, const char *(*validate)(const char *)) {
       if (error) continue;
       editorSetStatusMessage("");
       return buf;
-    } else if (c < 128 && !iscntrl((unsigned char)c)) {
-      if (buflen == bufsize - 1) {
+    } else if (c >= 32 && c <= 0x10ffff && c != 127) {
+      if (buflen + 4 >= bufsize) {
         bufsize *= 2;
         buf = (char*)realloc(buf, bufsize);
         if (!buf) die("realloc");
       }
-      buf[buflen++] = c;
+      buflen += utf8::encode(c, buf + buflen);
       buf[buflen] = '\0';
     }
   }
@@ -1584,103 +1542,57 @@ void swapRow(int a , int b){
   E.dirty++;
 }
 
-// Shift-Up and Shift-Down repeat the horizontal selection steps across a
-// line break. This includes the break in the text copied or cut by the user.
+// Shift uses the same grapheme and cell movements as the ordinary arrows.
+// At the top and bottom, vertical selection extends to the edge of the text.
 void editorShiftMoveCursor(int key) {
+  if (!selecting) {
+    anchor = {E.cy, E.cx};
+    selecting = true;
+  }
   switch (key) {
-    case SHIFT_ARROW_LEFT:
-      if (H.dir < 0) {
-        highlightRemoveCharFromBack();
-      } else if (E.cx <= 0) {
-        if (E.cy > 0) {
-          highlightInsertCharFront('\r');
-        }
-      } else if(E.cx - 1 < E.row[E.cy].size) {
-        highlightInsertCharFront(E.row[E.cy].chars[E.cx-1]);
-      }
-      editorMoveCursor(ARROW_LEFT);
-      break;
-
-    case SHIFT_ARROW_RIGHT:
-      if (H.dir > 0) {
-        highlightRemoveCharFromFront();
-      } else if (E.cx >= E.row[E.cy].size) {
-        highlightInsertCharBack('\r');
-      } else if(E.cx >= 0) {
-        highlightInsertCharBack(E.row[E.cy].chars[E.cx]);
-      }
-      editorMoveCursor(ARROW_RIGHT);
-      break;
-
+    case SHIFT_ARROW_LEFT: editorMoveCursor(ARROW_LEFT); break;
+    case SHIFT_ARROW_RIGHT: editorMoveCursor(ARROW_RIGHT); break;
     case SHIFT_ARROW_UP:
-      if (E.cy == 0) {
-        while (E.cx > 0) {
-          editorShiftMoveCursor(SHIFT_ARROW_LEFT);
-        }
-      } else if (E.cy <= E.numrows) {
-        int temp = E.cx;
-        while (E.cx > 0) {
-          editorShiftMoveCursor(SHIFT_ARROW_LEFT);
-        }
-        editorShiftMoveCursor(SHIFT_ARROW_LEFT);
-        while (E.cx > temp) {
-          editorShiftMoveCursor(SHIFT_ARROW_LEFT);
-        }
-      }
+      if (!E.cy) E.cx = 0;
+      else editorMoveCursor(ARROW_UP);
       break;
-
-      case SHIFT_ARROW_DOWN:
-        if (E.cy+1 == E.numrows) {
-          while (E.cx < E.row[E.cy].size) {
-            editorShiftMoveCursor(SHIFT_ARROW_RIGHT);
-          }
-        } else if ((E.cy >= 0) && (E.cy + 1 < E.numrows)) {
-          int temp = E.cx;
-          while (E.cx < E.row[E.cy].size) {
-            editorShiftMoveCursor(SHIFT_ARROW_RIGHT);
-          }
-          editorShiftMoveCursor(SHIFT_ARROW_RIGHT);
-          while (E.cx < E.row[E.cy].size && E.cx < temp) {
-            editorShiftMoveCursor(SHIFT_ARROW_RIGHT);
-          }
-        }
-        break;
-
-    default:
-    {
-      editorSetStatusMessage("An error has occured. Wrong use of editorShiftMoveCursor.");
-      break; 
-    }
+    case SHIFT_ARROW_DOWN:
+      if (E.cy + 1 == E.numrows) E.cx = E.row[E.cy].size;
+      else editorMoveCursor(ARROW_DOWN);
+      break;
   }
 }
 
-// Ctrl-Left and Ctrl-Right only navigate. The vertical shortcuts change
-// text, so swapRow and editorInsertNewline handle marking the file dirty.
+// The first step may cross a line break. Scan the rest in one forward
+// pass so Ctrl-Left need not re-segment a long Unicode line for each key.
+static void moveWord(bool right, bool extend) {
+  if (extend) editorShiftMoveCursor(right ? SHIFT_ARROW_RIGHT : SHIFT_ARROW_LEFT);
+  else editorMoveCursor(right ? ARROW_RIGHT : ARROW_LEFT);
+  if (E.cy == E.numrows) return;
+  erow *row = &E.row[E.cy];
+  if (right) {
+    while (E.cx < row->size && row->render[E.cx] == ' ')
+      E.cx = utf8::next(row->chars, row->size, E.cx);
+    while (E.cx < row->size && row->render[E.cx] != ' ')
+      E.cx = utf8::next(row->chars, row->size, E.cx);
+  } else {
+    int lastWord = 0;
+    bool space = true;
+    for (int i = 0; i < E.cx; i = utf8::next(row->chars, row->size, i)) {
+      if (space && row->render[i] != ' ') lastWord = i;
+      space = row->render[i] == ' ';
+    }
+    E.cx = lastWord;
+  }
+}
+
 void editorCtrlMoveCursor(int key) {
   switch (key) {
     case CTRL_ARROW_LEFT:
-    {
-      editorProcessKeypress(ARROW_LEFT);
-      while (E.cx > 0 && E.row[E.cy].render[E.cx-1] == ' ') {
-        editorProcessKeypress(ARROW_LEFT);
-      }
-      while (E.cx > 0 && E.row[E.cy].render[E.cx-1] != ' ') {
-        editorProcessKeypress(ARROW_LEFT);
-      }
-      break;
-    }
     case CTRL_ARROW_RIGHT:
-    {
-      editorProcessKeypress(ARROW_RIGHT);
-      if (E.cy == E.numrows) break;
-      while (E.cx < E.row[E.cy].size && E.row[E.cy].render[E.cx] == ' ') {
-        editorProcessKeypress(ARROW_RIGHT);
-      }
-      while (E.cx < E.row[E.cy].size && E.row[E.cy].render[E.cx] != ' ') {
-        editorProcessKeypress(ARROW_RIGHT);
-      }
+      moveWord(key == CTRL_ARROW_RIGHT, false);
+      detectSnippet();
       break;
-    }
     case CTRL_ARROW_UP:
     {
       if (E.cy > 0 && E.cy <= E.numrows) {
@@ -1717,44 +1629,12 @@ void editorCtrlMoveCursor(int key) {
   }
 }
 
-void editorCtrlShiftMoveCursor(int key) {
-  switch (key) {
-    case CTRL_SHIFT_ARROW_LEFT:
-    {
-      editorShiftMoveCursor(SHIFT_ARROW_LEFT);
-      while (E.cx > 0 && E.row[E.cy].render[E.cx-1] == ' ') {
-        editorShiftMoveCursor(SHIFT_ARROW_LEFT);
-      }
-      while (E.cx > 0 && E.row[E.cy].render[E.cx-1] != ' ') {
-        editorShiftMoveCursor(SHIFT_ARROW_LEFT);
-      }
-      break;
-    }
-    case CTRL_SHIFT_ARROW_RIGHT:
-    {
-      editorShiftMoveCursor(SHIFT_ARROW_RIGHT);
-      while (E.cx < E.row[E.cy].size && E.row[E.cy].render[E.cx] == ' ') {
-        editorShiftMoveCursor(SHIFT_ARROW_RIGHT);
-      }
-      while (E.cx < E.row[E.cy].size && E.row[E.cy].render[E.cx] != ' ') {
-        editorShiftMoveCursor(SHIFT_ARROW_RIGHT);
-      }
-      break;
-    }
-    default:
-    {
-      editorSetStatusMessage("An error has occured. Wrong use of editorCtrlShiftMoveCursor.");
-      break;
-    }
-  }
-}
-
 void editorMoveCursor(int key) {
   erow *row = (E.cy >= E.numrows) ? NULL : &E.row[E.cy];
   switch (key) {
     case ARROW_LEFT:
       if (E.cx != 0) {
-        E.cx--;
+        E.cx = utf8::previous(row->chars, E.cx);
       } else if (E.cy > 0) {
         E.cy--;
         E.cx = E.row[E.cy].size;
@@ -1762,103 +1642,25 @@ void editorMoveCursor(int key) {
       break;
     case ARROW_RIGHT:
       if (row && E.cx < row->size) {
-        E.cx++;
+        E.cx = utf8::next(row->chars, row->size, E.cx);
       } else if (row && E.cx == row->size) {
         E.cy++;
         E.cx = 0;
       }
       break;
-    case ARROW_UP:
-      if (E.cy != 0) {
-        E.cy--;
-      }
-      break;
-    case ARROW_DOWN:
-      if (E.cy  < E.numrows ) {
-        E.cy++;
-      }
-      break;
-  }
-
-  row = (E.cy >= E.numrows) ? NULL : &E.row[E.cy];
-  int rowlen = row ? row->size : 0;
-  if (E.cx > rowlen) {
-    E.cx = rowlen;
+    case ARROW_UP: moveToRow(E.cy - 1); break;
+    case ARROW_DOWN: moveToRow(E.cy + 1); break;
   }
 }
 
-void editorProcessKeypress(int c) { 
-  editorSetStatusMessage("%d char", c);
-  // On systems with signed char, the UTF-8 bytes for Æ, Ø, Å and their
-  // lowercase forms arrive as negative values. The shared lead byte (0xC3)
-  // falls through to the c < 0 return. The second byte selects a TeX macro.
+void editorProcessKeypress(int c) {
+  Position start, end;
   switch (c) {
-    case -123:
-      editorInsertChar('{');      
-      editorInsertChar(92);
-      editorInsertChar('A');      
-      editorInsertChar('A');      
-      editorInsertChar('}');      
-      detectSnippet(&E.row[E.cy]);
-      spellCheck();
-      clearHighlight();
+    case INVALID_UTF8:
+      editorSetStatusMessage("Ignored invalid UTF-8 input.");
       break;
-    case -122:
-      editorInsertChar('{');      
-      editorInsertChar(92);
-      editorInsertChar('A');      
-      editorInsertChar('E');      
-      editorInsertChar('}');      
-      detectSnippet(&E.row[E.cy]);
-      spellCheck();
-      clearHighlight();
-      break;
-    case -104:
-      editorInsertChar('{');      
-      editorInsertChar(92);
-      editorInsertChar('O');
-      editorInsertChar('}');      
-      detectSnippet(&E.row[E.cy]);
-      spellCheck();
-      clearHighlight();
-      break;
-    case -91:
-      editorInsertChar('{');      
-      editorInsertChar(92);
-      editorInsertChar('a');      
-      editorInsertChar('a');      
-      editorInsertChar('}');      
-      detectSnippet(&E.row[E.cy]);
-      spellCheck();
-      clearHighlight();
-      break;
-    case -90:
-      editorInsertChar('{');      
-      editorInsertChar(92);
-      editorInsertChar('a');      
-      editorInsertChar('e');      
-      editorInsertChar('}');      
-      detectSnippet(&E.row[E.cy]);
-      spellCheck();
-      clearHighlight();
-      break;
-    case -72:
-      editorInsertChar('{');      
-      editorInsertChar(92);
-      editorInsertChar('o');      
-      editorInsertChar('}');      
-      detectSnippet(&E.row[E.cy]);
-      spellCheck();
-      clearHighlight();
-      break;
-    default:
-      break;
-  }
-  if (c < 0) {
-    return;
-  }
-  switch (c) {
     case '\r':
+      clearHighlight();
       editorInsertNewline();
       spellCheck();
       break;
@@ -1870,10 +1672,10 @@ void editorProcessKeypress(int c) {
       break;
 
     case CTRL_KEY('C'):
-      if (H.size < 2) {
+      if (!selection(start, end)) {
         editorSetStatusMessage("Nothing to copy.");
       } else  {
-        editorCopy(H.chars);
+        editorCopy(start, end);
       }
       break;
 
@@ -1945,9 +1747,9 @@ void editorProcessKeypress(int c) {
       break;
 
     case CTRL_KEY('X'):
-      if (H.size < 2) {
+      if (!selection(start, end)) {
         editorSetStatusMessage("Nothing to cut.");
-      } else if (editorCopy(H.chars)) {
+      } else if (editorCopy(start, end)) {
         editorProcessKeypress(BACKSPACE);
       }
       break;
@@ -1976,7 +1778,7 @@ void editorProcessKeypress(int c) {
 
     case CTRL_SHIFT_ARROW_LEFT:
     case CTRL_SHIFT_ARROW_RIGHT:
-      editorCtrlShiftMoveCursor(c);
+      moveWord(c == CTRL_SHIFT_ARROW_RIGHT, true);
       break;
 
     case '\t':
@@ -2004,42 +1806,21 @@ void editorProcessKeypress(int c) {
     case BACKSPACE:
     case CTRL_KEY('H'):
     case DEL_KEY:
-      if (H.size == 1) {
+      if (selection(start, end)) {
+        eraseSelection(start, end);
+      } else {
         if (c == DEL_KEY) editorMoveCursor(ARROW_RIGHT);
         editorDelChar();
-      } else if (H.size > 1) {
-        // A rightward selection ends with the cursor after the text, so
-        // repeated Backspace removes it. For a leftward selection the
-        // cursor is before the text, so step right before each deletion.
-        if (H.dir < 0) {
-          for (int i = 0; i < H.size - 1; i++) {
-            editorDelChar();
-          }
-        } else if (H.dir > 0) {
-          for (int i = 0; i < H.size - 1; i++) {
-            editorMoveCursor(ARROW_RIGHT);
-            editorDelChar();
-          }
-        }
       }
       clearHighlight();
-      detectSnippet(&E.row[E.cy]);
+      detectSnippet();
       spellCheck();
       break;
 
     case PAGE_UP:
     case PAGE_DOWN:
-      {
-        if (c == PAGE_UP) {
-          E.cy = E.rowoff;
-        } else if (c == PAGE_DOWN) {
-          E.cy = E.rowoff + E.screenrows - 1;
-          if (E.cy > E.numrows) E.cy = E.numrows;
-        }
-        int times = E.screenrows;
-        while (times--)
-          editorMoveCursor(c == PAGE_UP ? ARROW_UP : ARROW_DOWN);
-      }
+      moveToRow(c == PAGE_UP ? E.rowoff - E.screenrows
+                             : E.rowoff + 2 * E.screenrows - 1);
       clearHighlight();
       break;
 
@@ -2048,7 +1829,7 @@ void editorProcessKeypress(int c) {
     case ARROW_LEFT:
     case ARROW_RIGHT:
       editorMoveCursor(c);
-      detectSnippet(&E.row[E.cy]);
+      detectSnippet();
       spellCheck();
       clearHighlight();
       break;
@@ -2060,7 +1841,7 @@ void editorProcessKeypress(int c) {
 
     default:
       editorInsertChar(c);
-      detectSnippet(&E.row[E.cy]);
+      detectSnippet();
       spellCheck();
       clearHighlight();
       break;
@@ -2075,17 +1856,14 @@ void initEditor() {
   E.rowoff = 0;
   E.coloff = 0;
   E.numrows = 0;
+  E.rowCapacity = 0;
   E.row = NULL;
   E.dirty = 0;
   E.filename = NULL;
   E.statusmsg[0] = '\0';
   E.statusmsg_time = 0;
 
-  H.size = 0;
-  highlightInsertCharFront('\0');
-  H.hx = NULL;
-  H.hy = NULL;
-  H.dir = 0;
+  clearHighlight();
 
   // Reserve the bottom two rows for status and messages on startup and resize.
   if (getWindowSize(&E.screenrows, &E.screencols) == -1) die("getWindowSize");

@@ -9,6 +9,11 @@ for tool in make gcc g++; do
     echo "$tool found"
 done
 
+if ! printf "#include <utf8proc.h>\n" | gcc -E -x c - >/dev/null 2>&1; then
+    echo "Missing utf8proc headers. Run sudo apt install libutf8proc-dev" >&2
+    exit 1
+fi
+
 make
 cp TeX-edit /usr/local/bin/
 chmod a+x /usr/local/bin/TeX-edit

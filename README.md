@@ -90,6 +90,24 @@ onto the previous line.
 ## Features
 TeX-edit comes with autocomplete and syntax highlighting to speed up your typesetting and 
 reduce the time spent debugging.
+
+### UTF-8 editing
+
+Use a UTF-8 terminal. Type or paste text such as **æøå ÆØÅ**, **café** or
+**東京** directly. TeX-edit keeps the original UTF-8 bytes in `main.tex`.
+It leaves existing TeX commands such as `{\ae}` unchanged.
+
+Left, Right, Backspace, Delete and Shift selection operate on whole grapheme
+clusters. For example, a letter with a combining accent takes one step.
+Vertical movement and scrolling use terminal columns. Most CJK characters
+take two columns. Some terminals display emoji sequences differently.
+
+The editor still uses pdfLaTeX. The document's packages and fonts determine
+which characters appear in the PDF. If pdfLaTeX rejects `π`, Ctrl-S and
+Ctrl-E can report `pdfLaTeX: unsupported π (U+03C0) on line 4.` Use Ctrl-L
+to inspect the saved log. For a mathematical pi, write `\pi` in math mode.
+A successful save preserves the source even if the PDF omits a character.
+
 ### Autocomplete
 Some LaTeX commands can be rather long. Autocomplete allows TAB to be used to autocomplete a LaTeX command. 
 For example, when I type \xr and press TAB, the command will be expanded to \xrightarrow{} placing the cursor 
@@ -146,7 +164,7 @@ TeX-edit. On Ubuntu, install the build and test dependencies with
 ```sh
 sudo apt-get update
 sudo apt-get install --no-install-recommends \
-  make g++ libx11-dev python3 xauth xsel xvfb zip unzip poppler-utils \
+  make g++ libx11-dev libutf8proc-dev python3 xauth xsel xvfb zip unzip poppler-utils \
   texlive-latex-extra texlive-pictures
 make test
 ```
@@ -155,7 +173,7 @@ GitHub Actions runs the same command on pushes and pull requests. To run just
 the terminal tests or just the document tests, use
 
 ```sh
-python3 -B -m unittest -v tests.test_editor
+python3 -B -m unittest -v tests.test_editor tests.test_utf8
 python3 -B -m unittest -v tests.test_documents
 ```
 
@@ -199,9 +217,9 @@ sudo bash setup.sh
 ```
 
 ### Make Dependencies 
-In order to compile you'll need 'Xlib.h' which can be installed with 
+Install the X11 and utf8proc development headers before running setup.
 ``` 
-sudo apt install libx11-dev
+sudo apt install libx11-dev libutf8proc-dev
 ```
 
 ### Runtime Dependencies

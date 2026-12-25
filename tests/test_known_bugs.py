@@ -258,7 +258,6 @@ class KnownBugTests(ProjectTest):
             r"\begin{figure*}", r"\begin{center}", r"\end{center}", r"\end{figure*}",
         ])
 
-    @known_bug
     def test_13_backspace_after_enter_removes_only_the_new_line_break(self):
         editor = self.edit("abc\ndef\n")
         editor.press(RIGHT, SHIFT_RIGHT, SHIFT_RIGHT, "\r")
@@ -282,7 +281,6 @@ class KnownBugTests(ProjectTest):
         self.assertEqual(editor.lines[:2], [r"\xr", " "])
         self.assertEqual(editor.cursor, (2, 2))
 
-    @known_bug
     def test_15_save_reports_undefined_control_sequence(self):
         editor = self.edit(article(r"A \misspelledcommand here."))
         editor.press(ctrl("s"))
