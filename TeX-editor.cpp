@@ -1469,7 +1469,8 @@ void swapRow(int a , int b){
   E.row[b].hl = NULL;
   E.row[b].hl_multiline_math = 0;
   editorUpdateRow(&E.row[b]);
-  }
+  E.dirty++;
+}
 
 void editorShiftMoveCursor(int key) {
   switch (key) {
@@ -1555,6 +1556,7 @@ void editorCtrlMoveCursor(int key) {
     case CTRL_ARROW_RIGHT:
     {
       editorProcessKeypress(ARROW_RIGHT);
+      if (E.cy == E.numrows) break;
       while (E.cx < E.row[E.cy].size && E.row[E.cy].render[E.cx] == ' ') {
         editorProcessKeypress(ARROW_RIGHT);
       }
@@ -1597,7 +1599,6 @@ void editorCtrlMoveCursor(int key) {
       break;
     }
   }
-  E.dirty++;
 }
 
 void editorCtrlShiftMoveCursor(int key) {

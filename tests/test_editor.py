@@ -1,6 +1,5 @@
 """Regression tests at the keyboard and terminal boundary."""
 
-import unittest
 from zipfile import ZipFile
 
 from tests.support import (
@@ -77,6 +76,7 @@ class EditorTests(ProjectTest):
         self.assertEqual(editor.cursor, (1, 10))
         editor.press(CTRL_LEFT)
         self.assertEqual(editor.cursor, (1, 7))
+        self.assertNotIn("(modified)", editor.status)
         editor.press(CTRL_DOWN)
         self.assertEqual(editor.lines[:2], ["last", "one   two"])
         self.assertEqual(editor.cursor, (2, 7))
@@ -216,11 +216,27 @@ class EditorTests(ProjectTest):
         self.assertIn("export-filename:plot.svg;export-do", create)
         self.assertEqual(opened, "plot.svg")
 
-    @unittest.expectedFailure
     def test_word_navigation_alone_keeps_document_clean(self):
         editor = self.edit("one two\n")
-        editor.press(CTRL_RIGHT, CTRL_LEFT)
+        editor.press(CTRL_RIGHT)
+        self.assertEqual(editor.cursor, (1, 4))
         self.assertNotIn("(modified)", editor.status)
+        editor.press(CTRL_LEFT)
+        self.assertEqual(editor.cursor, (1, 1))
+        self.assertEqual(editor.lines[0], "one two")
+        self.assertNotIn("(modified)", editor.status)
+        editor.press(END, CTRL_RIGHT, CTRL_LEFT)
+        self.assertEqual(editor.cursor, (1, 5))
+        self.assertNotIn("(modified)", editor.status)
+        editor.quit()
+
+    def test_word_navigation_preserves_unsaved_changes(self):
+        editor = self.edit("one two\n")
+        editor.press(END, " three", CTRL_LEFT)
+        self.assertIn("(modified)", editor.status)
+        editor.press(CTRL_RIGHT, ctrl("q"))
+        self.assertIn("unsaved changes", editor.message)
+        self.assertEqual(editor.lines[0], "one two three")
 
     def test_cut_without_selection_preserves_text(self):
         editor = self.edit("keep\nnext\n")

@@ -121,13 +121,7 @@ with shell escape disabled and interactive prompts suppressed. The document
 tests check both views of the same file with `pdftotext` and Python's
 `zipfile`, then reopen and edit a saved document.
 
-### Known issues covered by tests
-
-Tests marked with `unittest.expectedFailure` still run. When a fix makes one
-pass, the suite reports an unexpected success. Remove the corresponding
-decorator with the fix.
-
-- Ctrl-Left and Ctrl-Right mark the document as modified.
+### Testing `TeX-edit-make` with minimal inputs
 
 With only `main.tex` and `main.pdf`, `TeX-edit-make` can create a valid document
 and return status 1 when cleaning up absent optional files. That test accepts
