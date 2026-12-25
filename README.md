@@ -32,7 +32,7 @@ TeX-edit-make filename.pdf
 
 - Ctrl-C = Copy highlighted test to clipboard
 - Ctrl-V = Paste text from clipboard
-- Ctrl-X = Cut highlighted test to clipboard
+- Ctrl-X = Cut highlighted text to the clipboard. With no selection, leave the document and clipboard unchanged.
 - Shift-Rightarrow = Highlight text one character to the right
 - Shift-Leftarrow = Highlight text one character to the left
 - Shift-Uparrow = Highlight text until the character above the current one
@@ -123,11 +123,10 @@ tests check both views of the same file with `pdftotext` and Python's
 
 ### Known issues covered by tests
 
-Two tests use `unittest.expectedFailure`. They still run. When a fix makes one
+Tests marked with `unittest.expectedFailure` still run. When a fix makes one
 pass, the suite reports an unexpected success. Remove the corresponding
 decorator with the fix.
 
-- Ctrl-X with no selection deletes the previous character.
 - Ctrl-Left and Ctrl-Right mark the document as modified.
 
 With only `main.tex` and `main.pdf`, `TeX-edit-make` can create a valid document

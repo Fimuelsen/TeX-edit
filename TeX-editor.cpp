@@ -1829,11 +1829,11 @@ void editorProcessKeypress(int c) {
 
     case CTRL_KEY('X'):
       if (H.size < 2) {
-        editorSetStatusMessage("Nothing to copy.");
-      } else  {
+        editorSetStatusMessage("Nothing to cut.");
+      } else {
         editorCopy(H.chars);
+        editorProcessKeypress(BACKSPACE);
       }
-      editorProcessKeypress(BACKSPACE);
       break;
 
     case CTRL_KEY('Y'):

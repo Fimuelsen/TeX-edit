@@ -142,6 +142,9 @@ class EditorTests(ProjectTest):
         self.assertEqual(editor.lines[0], "don't \\alpha don't")
         editor.press(HOME, CTRL_RIGHT, RIGHT, SELECT_RIGHT, ctrl("x"))
         self.assertEqual(editor.lines[0], "don't  don't")
+        # A second cut with no selection must leave the clipboard intact.
+        editor.press(ctrl("x"))
+        self.assertEqual(editor.lines[0], "don't  don't")
         editor.press(END, " ", ctrl("v"))
         self.assertEqual(editor.lines[0], "don't  don't \\alpha")
         editor.quit(ctrl("p"))
@@ -219,8 +222,15 @@ class EditorTests(ProjectTest):
         editor.press(CTRL_RIGHT, CTRL_LEFT)
         self.assertNotIn("(modified)", editor.status)
 
-    @unittest.expectedFailure
     def test_cut_without_selection_preserves_text(self):
-        editor = self.edit("keep\n")
+        editor = self.edit("keep\nnext\n")
         editor.press(END, ctrl("x"))
-        self.assertEqual(editor.lines[0], "keep")
+        self.assertEqual(editor.lines[:2], ["keep", "next"])
+        self.assertEqual(editor.cursor, (1, 5))
+        self.assertIn("Nothing to cut", editor.message)
+        # Backspace at the start of a line would join it to the previous one.
+        editor.press(DOWN, HOME, ctrl("x"))
+        self.assertEqual(editor.lines[:2], ["keep", "next"])
+        self.assertEqual(editor.cursor, (2, 1))
+        self.assertNotIn("(modified)", editor.status)
+        editor.quit()
