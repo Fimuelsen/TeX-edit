@@ -150,6 +150,25 @@ class EditorTests(ProjectTest):
         self.assertEqual(editor.cursor, (5, 1))
         editor.quit(ctrl("p"))
 
+    def test_paste_updates_math_on_inserted_and_following_rows(self):
+        editor = self.edit("ab\nnext\n$\nafter\n", clipboard="c\n$\nx")
+        editor.press(RIGHT, ctrl("v"))
+        self.assertEqual(editor.lines[:6], ["ac", "$", "xb", "next", "$", "after"])
+        self.assertEqual(editor.cursor, (3, 2))
+        self.assertIn("\x1b[32mxb", editor.raw[2])
+        self.assertIn("\x1b[32mnext", editor.raw[3])
+        self.assertNotIn("\x1b[32m", editor.raw[5])
+        editor.quit(ctrl("p"))
+
+    def test_paste_at_virtual_eof(self):
+        editor = self.edit("first\n", clipboard="\n\n")
+        editor.press(DOWN, ctrl("v"))
+        self.assertIn("3 lines", editor.status)
+        self.assertEqual(editor.cursor, (4, 1))
+        editor.press("x")
+        self.assertEqual(editor.lines[:4], ["first", "", "", "x"])
+        editor.quit(ctrl("p"))
+
     def test_multiline_copy_paste_adds_no_extra_newline(self):
         editor = self.edit("one\ntwo\n>\n", clipboard=True)
         editor.press(SHIFT_DOWN, SELECT_RIGHT, ctrl("c"), DOWN, END, ctrl("v"))

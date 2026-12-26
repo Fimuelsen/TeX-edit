@@ -1,6 +1,6 @@
 CC = gcc
-TeX-edit: TeX-editor.cpp x11paste.c utf8.h
-	$(CC) TeX-editor.cpp -o TeX-edit -Wall -Wextra -pedantic -lX11 -lutf8proc
+TeX-edit: TeX-editor.cpp utf8.h
+	$(CC) TeX-editor.cpp -o TeX-edit -Wall -Wextra -pedantic -lutf8proc
 
 .PHONY: test
 test:

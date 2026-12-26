@@ -88,6 +88,18 @@ class KnownBugTests(ProjectTest):
         self.assertEqual(editor.lines[2], "A short line.Body")
         editor.quit(ctrl("p"))
 
+    def test_04_bulk_paste_near_top_of_long_document(self):
+        # Exceeds a typical pipe buffer. Shifting the 200,000 following
+        # rows for each newline would also make this redraw very slow.
+        editor = self.long_document(clipboard="line of TeX here\n" * 8192 + "last")
+        editor.press(RIGHT, ctrl("v"))
+        self.assertIn("8195/208196", editor.status)
+        self.assertEqual(editor.lines[editor.cursor[0] - 1], "lastody")
+        self.assertEqual(editor.cursor[1], 5)
+        editor.press(DOWN)
+        self.assertEqual(editor.lines[editor.cursor[0] - 1], "x")
+        editor.quit(ctrl("p"))
+
     def test_04_math_delimiter_can_change_every_following_line(self):
         editor = self.long_document()
         # A generous runner stack can hide recursion. Limit only the editor
@@ -203,7 +215,6 @@ class KnownBugTests(ProjectTest):
         # 100 distinct 71-byte lines trigger an incremental transfer in xsel.
         return "".join(f"% {i:03d} " + "x" * 64 + "\n" for i in range(100))
 
-    @known_bug
     def test_08_paste_entire_large_external_selection(self):
         block = self.clipboard_block()
         editor = self.edit(article("Body"), clipboard=block)
@@ -211,7 +222,6 @@ class KnownBugTests(ProjectTest):
         editor.quit(ctrl("p"))
         self.assertEqual(self.saved_source(), article(block + "Body").encode())
 
-    @known_bug
     def test_08_copy_and_paste_entire_large_selection_in_editor(self):
         block = self.clipboard_block()
         editor = self.edit(article(block + "Body"), clipboard=True)
@@ -220,6 +230,25 @@ class KnownBugTests(ProjectTest):
         editor.press(ctrl("d"), ctrl("v"), ctrl("s"))
         editor.quit(ctrl("p"))
         self.assertEqual(self.saved_source(), article(block + block + "Body").encode())
+
+    def test_08_failed_or_invalid_paste_leaves_document_unchanged(self):
+        self.env["PATH"] = str(self.cwd) + os.pathsep + self.env["PATH"]
+        editor = self.edit("keep me\n")
+        editor.press(RIGHT)
+        for script, message in [
+            ("printf partial; exit 1", "Paste failed"),
+            (r"printf 'partial\377'", "not valid UTF-8"),
+            (r"printf 'partial\000rest'", "Paste failed"),
+            ("exit 0", "Nothing to paste"),
+        ]:
+            with self.subTest(script=script):
+                executable(self.cwd / "xsel", script)
+                editor.press(ctrl("v"))
+                self.assertIn(message, editor.message)
+                self.assertEqual(editor.lines[0], "keep me")
+                self.assertEqual(editor.cursor, (1, 2))
+                self.assertNotIn("(modified)", editor.status)
+        editor.quit()
 
     def test_11_pasted_tab_does_not_trigger_autocomplete(self):
         expression = "\\frac\t{1}{2}"

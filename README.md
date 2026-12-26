@@ -164,7 +164,7 @@ TeX-edit. On Ubuntu, install the build and test dependencies with
 ```sh
 sudo apt-get update
 sudo apt-get install --no-install-recommends \
-  make g++ libx11-dev libutf8proc-dev python3 xauth xsel xvfb zip unzip poppler-utils \
+  make g++ libutf8proc-dev python3 xauth xsel xvfb zip unzip poppler-utils \
   texlive-latex-extra texlive-pictures
 make test
 ```
@@ -217,16 +217,16 @@ sudo bash setup.sh
 ```
 
 ### Make Dependencies 
-Install the X11 and utf8proc development headers before running setup.
+Install the utf8proc development headers before running setup.
 ``` 
-sudo apt install libx11-dev libutf8proc-dev
+sudo apt install libutf8proc-dev
 ```
 
 ### Runtime Dependencies
 - pdflatex (pdfTeX 3.14159265-2.6-1.40.20 (TeX Live 2019/Debian) kpathsea version 6.3.1)
 - zip 
 - python3 (version 3.8.5)
-- xsel (version 1.2.0 by Conrad Parker)
+- xsel for X11 clipboard copy and paste (version 1.2.0 by Conrad Parker)
 - touch
 
 ## License

@@ -47,7 +47,7 @@ class ProjectTest(unittest.TestCase):
         build = tempfile.TemporaryDirectory()
         cls.addClassCleanup(build.cleanup)
         cls.bin = Path(build.name).resolve()
-        for name in ("Makefile", "x11paste.c", "utf8.h"):
+        for name in ("Makefile", "utf8.h"):
             shutil.copyfile(ROOT / name, cls.bin / name)
         stage(ROOT / "TeX-editor.cpp", cls.bin / "TeX-editor.cpp")
         subprocess.run(["make", "-s", "TeX-edit"], cwd=cls.bin, check=True)

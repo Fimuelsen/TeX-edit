@@ -24,8 +24,6 @@
 #include <unistd.h>
 #include <signal.h>
 
-// The X11 paste helper shares its display and window with editorPaste().
-#include "x11paste.c"
 #include "utf8.h"
 
 /*** defines ***/
@@ -647,13 +645,16 @@ static void highlightRow(erow *row) {
 // A delimiter can change every following line. Walk forward without
 // growing the call stack. Once the outgoing state is unchanged, the next
 // row has the same input as before and its highlighting is still valid.
-static void editorUpdateSyntax(int start) {
+// Always process the entire edited range. Return the first untouched row
+// so callers can restore command spelling colours only where needed.
+static int editorUpdateSyntax(int start, int lastEdited = -1) {
   for (int i = start; i < E.numrows; ++i) {
     erow *row = &E.row[i];
     int previous = row->hl_multiline_math;
     highlightRow(row);
-    if (row->hl_multiline_math == previous) break;
+    if (i >= lastEdited && row->hl_multiline_math == previous) return i + 1;
   }
+  return E.numrows;
 }
 
 int editorSyntaxToColor(int hl) {
@@ -688,7 +689,7 @@ static void snapCursor() {
   }
 }
 
-void editorUpdateRow(erow *row) {
+static void renderRow(erow *row) {
   // A tab renders as one space. Byte offsets therefore match in both
   // buffers, even when a glyph occupies multiple bytes or terminal cells.
   free(row->render);
@@ -698,37 +699,46 @@ void editorUpdateRow(erow *row) {
   for (int j = 0; j < row->size; ++j)
     if (row->render[j] == '\t') row->render[j] = ' ';
   row->rsize = row->size;
+}
+
+void editorUpdateRow(erow *row) {
+  renderRow(row);
   editorUpdateSyntax(row->idx);
 }
 
-// Moving rows changes their indices. Keep idx in sync with the array so
-// the syntax highlighter can find each row's neighbours after an edit.
-void editorInsertRow(int at, char *s, size_t len) {
-  if (at < 0 || at > E.numrows) return;
-
-  // Loading and pasting add one line at a time. Avoid copying the entire
-  // array for every line when the allocator cannot extend it in place.
-  if ((size_t)E.numrows == E.rowCapacity) {
-    E.rowCapacity = E.rowCapacity ? 2 * E.rowCapacity : 64;
+// Reserve and shift the suffix just once, even for a multiline paste.
+// The caller must initialise all count rows before highlighting them.
+static void openRowGap(int at, int count) {
+  if (!count) return;
+  int total = E.numrows + count;
+  if ((size_t)total > E.rowCapacity) {
+    if (!E.rowCapacity) E.rowCapacity = 64;
+    while (E.rowCapacity < (size_t)total) E.rowCapacity *= 2;
     E.row = (erow*)realloc(E.row, sizeof(erow) * E.rowCapacity);
     if (!E.row) die("realloc");
   }
-  memmove(&E.row[at + 1], &E.row[at], sizeof(erow) * (E.numrows - at));
-  for (int j = at + 1; j <= E.numrows; j++) E.row[j].idx++;
+  memmove(E.row + at + count, E.row + at, sizeof(erow) * (E.numrows - at));
+  E.numrows = total;
+  for (int j = at + count; j < total; ++j) E.row[j].idx = j;
+}
 
-  E.row[at].idx = at;
+static erow *newRow(int at, size_t len) {
+  erow *row = &E.row[at];
+  *row = {};
+  row->idx = at;
+  row->size = len;
+  row->chars = (char*)malloc(len + 1);
+  if (!row->chars) die("malloc");
+  row->chars[len] = '\0';
+  return row;
+}
 
-  E.row[at].size = len;
-  E.row[at].chars = (char*)malloc(len + 1);
-  memcpy(E.row[at].chars, s, len);
-  E.row[at].chars[len] = '\0';
-
-  E.row[at].rsize = 0;
-  E.row[at].render = NULL;
-  E.row[at].hl = NULL;
-  E.row[at].hl_multiline_math = 0;  // A new row has no cached state.
-  E.numrows++;
-  editorUpdateRow(&E.row[at]);
+void editorInsertRow(int at, char *s, size_t len) {
+  if (at < 0 || at > E.numrows) return;
+  openRowGap(at, 1);
+  erow *row = newRow(at, len);
+  memcpy(row->chars, s, len);
+  editorUpdateRow(row);
   E.dirty++;
 }
 
@@ -823,26 +833,55 @@ void editorInsertNewline() {
   E.cx = 0;
 }
 
-// Clipboard text and generated TeX are data. Insert each line literally so
-// a tab cannot run autocomplete and other bytes cannot invoke shortcuts.
+// Clipboard text and generated TeX are literal data, never keyboard commands.
 static void editorInsertText(const char *text) {
-  while (*text) {
-    size_t len = strcspn(text, "\r\n");
-    if (len) {
-      if (E.cy == E.numrows) editorInsertRow(E.numrows, (char*)"", 0);
-      editorRowInsertString(&E.row[E.cy], E.cx, text, len);
-      E.cx += len;
-      text += len;
-    }
-    if (*text) {
-      if (text[0] == '\r' && text[1] == '\n') ++text;
-      ++text;
-      editorInsertNewline();
-    }
+  if (!*text) return;
+  int start = E.cy;
+  bool atEnd = start == E.numrows;
+  // Keep the original buffers alive across a possible E.row reallocation.
+  erow original = atEnd ? erow{} : E.row[start];
+  size_t bytes = strlen(text);
+  if (bytes >= (size_t)(INT_MAX - original.size) ||
+      bytes >= (size_t)(INT_MAX - E.numrows)) {
+    editorSetStatusMessage("Text too large to insert.");
+    return;
   }
+
+  int breaks = 0;
+  for (const char *p = text; *p; ++p) {
+    if (*p == '\r' || *p == '\n') ++breaks;
+    if (*p == '\r' && p[1] == '\n') ++p;
+  }
+  // At virtual EOF, inserting only line breaks leaves the cursor on the
+  // virtual line. Once text is inserted, its row can be split as usual.
+  int added = breaks;
+  if (atEnd && text[strspn(text, "\r\n")]) ++added;
+  openRowGap(start, added);
+  int last = start + breaks;
+  for (int i = start; i <= last && i < E.numrows; ++i) {
+    size_t len = strcspn(text, "\r\n");
+    int prefix = i == start ? E.cx : 0;
+    int suffix = i == last ? original.size - E.cx : 0;
+    erow *row = newRow(i, prefix + len + suffix);
+    if (prefix) memcpy(row->chars, original.chars, prefix);
+    memcpy(row->chars + prefix, text, len);
+    if (suffix) memcpy(row->chars + prefix + len, original.chars + E.cx, suffix);
+    renderRow(row);
+    if (i == last) E.cx = prefix + len;
+    text += len;
+    if (*text == '\r' && text[1] == '\n') ++text;
+    if (*text) ++text;
+  }
+
+  // The unchanged suffix previously inherited the original row's state.
+  if (!atEnd) E.row[last].hl_multiline_math = original.hl_multiline_math;
+  editorFreeRow(&original);
+  E.cy = last;
   snapCursor();
   clearHighlight();
-  spellCheck();
+  E.dirty++;
+  int end = editorUpdateSyntax(start, last);
+  for (int i = start; i < end; ++i) spellRowCheck(&E.row[i]);
   editorSetStatusMessage("");
   // Only a subsequent keyboard Tab may accept a suggestion at the new cursor.
   detectSnippet();
@@ -1428,24 +1467,30 @@ void editorSetStatusMessage(const char *fmt, ...) {
 /*** input ***/
 
 void editorPaste() {
-  display = XOpenDisplay(0);
-  if (!display) {
-    editorSetStatusMessage("Cannot open X display.");
+  // xsel handles X11 incremental transfers. Drain its pipe before waiting
+  // for exit, and never insert a partial result from a failed transfer.
+  FILE *pipe = popen("exec xsel --clipboard --output -t 5000 "
+                     "</dev/null 2>/dev/null", "r");
+  if (!pipe) {
+    editorSetStatusMessage("Paste failed. Cannot start xsel.");
     return;
   }
-  int N = DefaultScreen(display);
-  window = XCreateSimpleWindow(display, RootWindow(display, N), 0, 0, 1, 1, 0,
-    BlackPixel(display, N), WhitePixel(display, N)
-  );
-  char *text = XPaste();
-  XCloseDisplay(display);
-  if (!text) {
+  char *text = NULL;
+  size_t capacity = 0;
+  // NUL is not valid editor input. A complete text selection ends at EOF.
+  ssize_t length = getdelim(&text, &capacity, '\0', pipe);
+  bool complete = feof(pipe) && !ferror(pipe);
+  int status = pclose(pipe);
+  if (status != 0 || !complete)
+    editorSetStatusMessage("Paste failed. Could not read clipboard text.");
+  else if (length <= 0)
     editorSetStatusMessage("Nothing to paste.");
-    return;
-  }
-
-  if (utf8::valid(text, strlen(text))) editorInsertText(text);
-  else editorSetStatusMessage("Clipboard is not valid UTF-8. Paste cancelled.");
+  else if (length > INT_MAX)
+    editorSetStatusMessage("Clipboard too large to paste.");
+  else if (!utf8::valid(text, length))
+    editorSetStatusMessage("Clipboard is not valid UTF-8. Paste cancelled.");
+  else
+    editorInsertText(text);
   free(text);
 }
 
