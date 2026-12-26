@@ -156,7 +156,9 @@ These settings stay on your machine and do not define macros for LaTeX.
 ### Highlighting and diagnostics
 
 Recognized commands, including `\emph`, `\includegraphics` and `\includesvg`,
-appear in cyan outside math. Math is green and comments are dimmed. Commands
+appear in cyan outside math. Inline math (`$...$` or `\(...\)`) and display
+math (`$$...$$` or `\[...\]`) are green, including the delimiters. Highlighting
+continues across lines until the matching delimiter. Comments are dimmed. Commands
 missing from the index use the ordinary text color. A recognized package
 command may still need a `\usepackage` declaration.
 

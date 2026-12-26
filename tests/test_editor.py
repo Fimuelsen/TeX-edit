@@ -228,6 +228,33 @@ class EditorTests(ProjectTest):
         self.assertIn("\x1b[36m\\textbf\x1b[35m{\x1b[33myes", editor.raw[0])
         self.assertIn("\x1b[39m \\typo", editor.raw[0])
 
+    def test_latex_math_delimiters_and_contents_are_green(self):
+        editor = self.edit(r"before \(x+\alpha\) middle \[y=2\] after $z$" + "\n")
+        for formula, following in [(r"\(x+\alpha\)", " middle"),
+                                   (r"\[y=2\]", " after"), ("$z$", "")]:
+            self.assertIn("\x1b[32m" + formula + "\x1b[39m" + following, editor.raw[0])
+
+    def test_latex_math_propagates_through_edits_until_matching_close(self):
+        for opening, closing in [(r"\[", r"\]"), (r"\(", r"\)")]:
+            with self.subTest(opening=opening):
+                editor = self.edit(f"{opening}\nx % {closing}\ny\n{closing} done\nplain\n")
+                self.assertIn("\x1b[32my", editor.raw[2])
+                self.assertIn("\x1b[32m" + closing + "\x1b[39m done", editor.raw[3])
+                self.assertNotIn("\x1b[32m", editor.raw[4])
+                editor.press(DELETE)
+                self.assertNotIn("\x1b[32m", editor.raw[2])
+                editor.press("\\", DOWN, DOWN, DOWN, HOME, DELETE)
+                self.assertIn("\x1b[32mplain", editor.raw[4])
+                editor.press("\\")
+                self.assertNotIn("\x1b[32m", editor.raw[4])
+                editor.quit(ctrl("p"))
+
+    def test_escaped_literal_and_mismatched_math_delimiters(self):
+        editor = self.edit(r"\\[4pt] \\( \verb|\[| % \(" + "\n" +
+                           r"plain \[a\)b\] end" + "\n")
+        self.assertNotIn("\x1b[32m", editor.raw[0])
+        self.assertIn("plain \x1b[32m\\[a\\)b\\]\x1b[39m end", editor.raw[1])
+
     def test_multiline_math_colours_propagate_and_stop(self):
         editor = self.edit("$$\nx+y\n$$\nplain\n\\begin{align*}\ny=z\n\\end{align*}\nend\n")
         self.assertIn("\x1b[32mx+y", editor.raw[1])

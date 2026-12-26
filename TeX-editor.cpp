@@ -74,10 +74,13 @@ enum editorHighlight {
 
 /*** data ***/
 
+enum class MathDelimiter { None, Dollar, DoubleDollar, Parenthesis, Bracket };
+
 struct SyntaxState {
   tex::LexState lex;
-  int math;  // 0 outside math, 1 for $, 2 for $$
+  MathDelimiter math;
   bool align;
+  bool inMath() const { return math != MathDelimiter::None || align; }
   bool operator==(const SyntaxState &other) const {
     return lex == other.lex && math == other.math && align == other.align;
   }
@@ -355,6 +358,7 @@ static void forgetTokens(erow *row) {
 
 static void highlightRow(erow *row) {
   using tex::Kind;
+  using Math = MathDelimiter;
   SyntaxState state = row->idx ? E.row[row->idx - 1].state : SyntaxState{};
   forgetTokens(row);
   tex::Tokens tokens;
@@ -372,7 +376,20 @@ static void highlightRow(erow *row) {
       int style = HL_COMMAND;
       if (t.kind == Kind::Comment) style = HL_COMMENT;
       else if (t.kind == Kind::Literal) style = HL_NORMAL;
-      else {
+      else if (t.kind == Kind::Symbol) {
+        // A control symbol is already distinct from an escaped backslash.
+        // Colour both ends of a pair, even as the closer leaves math mode.
+        auto symbol = t.name(text);
+        bool wasMath = state.inMath();
+        if (!wasMath) {
+          if (symbol == "(") state.math = Math::Parenthesis;
+          if (symbol == "[") state.math = Math::Bracket;
+        } else if ((symbol == ")" && state.math == Math::Parenthesis) ||
+                   (symbol == "]" && state.math == Math::Bracket)) {
+          state.math = Math::None;
+        }
+        if (wasMath || state.inMath()) style = HL_MATH;
+      } else {
         if (t.kind == Kind::Definition) commands.add(t.name(text));
         if (t.kind == Kind::Begin || t.kind == Kind::End) {
           auto name = t.environment(text);
@@ -381,7 +398,7 @@ static void highlightRow(erow *row) {
             else state.align = false;
           }
         }
-        if (state.math || state.align) style = HL_MATH;
+        if (state.inMath()) style = HL_MATH;
       }
       memset(row->hl + i, style, t.end - i);
       i = t.end;
@@ -389,19 +406,21 @@ static void highlightRow(erow *row) {
     }
 
     char c = text[i];
-    if (c == '$') {
+    if (c == '$' && state.math != Math::Parenthesis && state.math != Math::Bracket) {
       // Escaped dollars have already been consumed as control symbols.
-      int width = i + 1 < row->size && text[i + 1] == '$' && state.math != 1 ? 2 : 1;
-      if (state.math == 2 && width == 1) {
+      bool pair = state.math != Math::Dollar && i + 1 < row->size && text[i + 1] == '$';
+      int width = pair ? 2 : 1;
+      if (state.math == Math::DoubleDollar && !pair) {
         row->hl[i++] = HL_ERROR;
       } else {
-        state.math = state.math ? 0 : width;
+        state.math = state.math != Math::None ? Math::None
+                   : pair ? Math::DoubleDollar : Math::Dollar;
         memset(row->hl + i, HL_MATH, width);
         i += width;
       }
       continue;
     }
-    int style = state.math || state.align ? HL_MATH : depth ? HL_ARGUMENT : HL_NORMAL;
+    int style = state.inMath() ? HL_MATH : depth ? HL_ARGUMENT : HL_NORMAL;
     if (c == '{') ++depth;
     if (c == '}' && depth) --depth;
     if (strchr("[]{}&", c)) style = HL_BRACKET;
