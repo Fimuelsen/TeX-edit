@@ -79,10 +79,10 @@ enum class MathDelimiter { None, Dollar, DoubleDollar, Parenthesis, Bracket };
 struct SyntaxState {
   tex::LexState lex;
   MathDelimiter math;
-  bool align;
-  bool inMath() const { return math != MathDelimiter::None || align; }
+  const tex::MathEnvironment *environment;
+  bool inMath() const { return math != MathDelimiter::None || environment; }
   bool operator==(const SyntaxState &other) const {
-    return lex == other.lex && math == other.math && align == other.align;
+    return lex == other.lex && math == other.math && environment == other.environment;
   }
 };
 
@@ -369,7 +369,8 @@ static void highlightRow(erow *row) {
   row->hl = (unsigned char*)realloc(row->hl, row->size);
   if (row->size && !row->hl) die("realloc");
   auto token = row->tokens().begin();
-  int depth = 0, alignStart = -1;
+  int depth = 0, environmentStart = -1;
+  const tex::MathEnvironment *opening = nullptr;
   for (int i = 0; i < row->size;) {
     if (token != row->tokens().end() && i == token->start) {
       auto &t = *token++;
@@ -391,12 +392,14 @@ static void highlightRow(erow *row) {
         if (wasMath || state.inMath()) style = HL_MATH;
       } else {
         if (t.kind == Kind::Definition) commands.add(t.name(text));
-        if (t.kind == Kind::Begin || t.kind == Kind::End) {
-          auto name = t.environment(text);
-          if (name == "align" || name == "align*") {
-            if (t.kind == Kind::Begin) alignStart = t.argEnd;
-            else state.align = false;
-          }
+        // Keep the surrounding \begin{...} and \end{...} in their usual
+        // syntax colours. Only the body introduces a new math context.
+        if (t.kind == Kind::Begin) {
+          opening = tex::MathEnvironment::open(t.environment(text), state.environment);
+          if (opening) environmentStart = t.argEnd;
+        } else if (t.kind == Kind::End && state.environment &&
+                   state.environment->name == t.environment(text)) {
+          state.environment = state.environment->outer;
         }
         if (state.inMath()) style = HL_MATH;
       }
@@ -406,7 +409,8 @@ static void highlightRow(erow *row) {
     }
 
     char c = text[i];
-    if (c == '$' && state.math != Math::Parenthesis && state.math != Math::Bracket) {
+    if (c == '$' && !state.environment &&
+        state.math != Math::Parenthesis && state.math != Math::Bracket) {
       // Escaped dollars have already been consumed as control symbols.
       bool pair = state.math != Math::Dollar && i + 1 < row->size && text[i + 1] == '$';
       int width = pair ? 2 : 1;
@@ -424,7 +428,7 @@ static void highlightRow(erow *row) {
     if (c == '{') ++depth;
     if (c == '}' && depth) --depth;
     if (strchr("[]{}&", c)) style = HL_BRACKET;
-    if (i == alignStart) state.align = true;
+    if (i == environmentStart) state.environment = opening;
     row->hl[i++] = style;
   }
   row->state = state;

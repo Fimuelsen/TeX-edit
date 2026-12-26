@@ -255,6 +255,52 @@ class EditorTests(ProjectTest):
         self.assertNotIn("\x1b[32m", editor.raw[0])
         self.assertIn("plain \x1b[32m\\[a\\)b\\]\x1b[39m end", editor.raw[1])
 
+    def test_math_environment_registry(self):
+        names = ["equation", "align", "alignat", "flalign", "gather", "multline", "eqnarray"]
+        for name in names + [n + "*" for n in names] + ["math", "displaymath"]:
+            with self.subTest(name=name):
+                args = "{2}" if name.startswith("alignat") else ""
+                editor = self.edit(f"before \\begin{{{name}}}{args}x+y\n"
+                                   f"z=\\alpha\\end{{{name}}} after\nplain\n")
+                self.assertIn("\x1b[32mx+y", editor.raw[0])
+                self.assertIn("\x1b[32mz=\\alpha\x1b[36m\\end", editor.raw[1])
+                self.assertIn("\x1b[39m after", editor.raw[1])
+                self.assertNotIn("\x1b[32m", editor.raw[2])
+                editor.quit()
+
+    def test_nested_math_requires_matching_end(self):
+        editor = self.edit(
+            "\\begin{equation}\n\\begin{split}\na\\end{split}b\n"
+            "\\begin{gather*}\n\\end{gather}\n\\end{gather*}\n"
+            "c\\end{equation} done\n")
+        self.assertIn("\x1b[32ma", editor.raw[2])
+        self.assertIn("\x1b[32mb", editor.raw[2])
+        self.assertIn("\x1b[32mc", editor.raw[6])
+        self.assertIn("\x1b[39m done", editor.raw[6])
+
+    def test_math_environment_ignores_literals_comments_and_similar_names(self):
+        editor = self.edit(
+            "% \\begin{equation}\n\\verb|\\begin{math}|\n"
+            "\\begin{verbatim}\n\\begin{displaymath}\n\\end{verbatim}\n"
+            "\\begin{equations}plain\\end{equations}\n"
+            "\\begin{equation}x % \\end{equation}\ny\\end{equation} done\n")
+        for line in editor.raw[:6]:
+            self.assertNotIn("\x1b[32m", line)
+        self.assertIn("\x1b[32my", editor.raw[7])
+        self.assertIn("\x1b[39m done", editor.raw[7])
+
+    def test_math_environment_rehighlight_after_renaming_and_removing_close(self):
+        editor = self.edit("\\begin{equation}\nx\n\\end{equation}\nafter\n")
+        editor.press(END, LEFT, "s")
+        self.assertNotIn("\x1b[32m", editor.raw[1])
+        editor.press(ctrl("h"), "*")
+        self.assertIn("\x1b[32mx", editor.raw[1])
+        self.assertNotIn("\x1b[32m", editor.raw[3])
+        editor.press(DOWN, DOWN, HOME, DELETE)
+        self.assertIn("\x1b[32mafter", editor.raw[3])
+        editor.press("\\")
+        self.assertNotIn("\x1b[32m", editor.raw[3])
+
     def test_multiline_math_colours_propagate_and_stop(self):
         editor = self.edit("$$\nx+y\n$$\nplain\n\\begin{align*}\ny=z\n\\end{align*}\nend\n")
         self.assertIn("\x1b[32mx+y", editor.raw[1])

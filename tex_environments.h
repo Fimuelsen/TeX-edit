@@ -1,9 +1,36 @@
 #pragma once
 
 #include <optional>
+#include <set>
 #include "tex_tokens.h"
 
 namespace tex {
+
+// Rows share immutable stacks of open math environments. A pointer is enough
+// to cache and compare the entire nesting context across edits and row moves.
+struct MathEnvironment {
+  std::string_view name;
+  const MathEnvironment *outer;
+
+  bool operator<(const MathEnvironment &other) const {
+    if (name != other.name) return name < other.name;
+    return std::less<const MathEnvironment *>{}(outer, other.outer);
+  }
+
+  static const MathEnvironment *open(std::string_view name, const MathEnvironment *outer) {
+    static constexpr std::string_view names[] = {
+      "equation", "equation*", "align", "align*", "alignat", "alignat*",
+      "flalign", "flalign*", "gather", "gather*", "multline", "multline*",
+      "eqnarray", "eqnarray*", "math", "displaymath",
+    };
+    // Store only registry literals, never views into editable row buffers.
+    // Set entries have stable addresses and repeat occurrences reuse them.
+    static std::set<MathEnvironment> contexts;
+    for (auto known : names)
+      if (known == name) return &*contexts.insert({known, outer}).first;
+    return nullptr;
+  }
+};
 
 struct Target {
   int row, byte;

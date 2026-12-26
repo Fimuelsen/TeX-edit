@@ -158,9 +158,15 @@ These settings stay on your machine and do not define macros for LaTeX.
 Recognized commands, including `\emph`, `\includegraphics` and `\includesvg`,
 appear in cyan outside math. Inline math (`$...$` or `\(...\)`) and display
 math (`$$...$$` or `\[...\]`) are green, including the delimiters. Highlighting
-continues across lines until the matching delimiter. Comments are dimmed. Commands
-missing from the index use the ordinary text color. A recognized package
-command may still need a `\usepackage` declaration.
+continues across lines until the matching delimiter.
+
+The bodies of `equation`, `align`, `alignat`, `flalign`, `gather`, `multline` and
+`eqnarray` are green, including their starred variants. The same applies to
+`math` and `displaymath`. Each matching `\end{...}` restores the surrounding
+highlighting, even when environments are nested.
+
+Comments are dimmed. Commands missing from the index use the ordinary text
+color. A recognized package command may still need a `\usepackage` declaration.
 
 When pdfLaTeX reports an undefined control sequence, TeX-edit marks the command
 red if the log context matches the source line through that command. Truncated
