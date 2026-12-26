@@ -62,6 +62,8 @@ enum editorKey {
   INVALID_UTF8
 };
 
+#include "shortcuts.h"
+
 enum editorHighlight {
   HL_NORMAL   = 0,
   HL_ERROR   = 1,
@@ -156,6 +158,7 @@ void die(const char *s) {
 }
 
 void disableRawMode() {
+  write(STDOUT_FILENO, "\x1b[<u", 4);
   if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &E.orig_termios) == -1) {
     die("tcsetattr");
   }
@@ -166,6 +169,8 @@ void enableRawMode() {
     die("tcgetattr");
   }
   atexit(disableRawMode);
+  // Request disambiguated keys on Kitty-compatible terminals.
+  write(STDOUT_FILENO, "\x1b[>1u", 5);
 
   // Let the editor handle shortcuts such as Ctrl-C and Ctrl-S itself.
   struct termios raw = E.orig_termios;
@@ -223,78 +228,17 @@ int editorReadKey() {
     return cp;
   }
 
-  if (c == '\x1b') {
-    char seq[5];
-
-    if (read(STDIN_FILENO, &seq[0], 1) != 1) return '\x1b';
-    if (read(STDIN_FILENO, &seq[1], 1) != 1) return '\x1b';
-
-    if (seq[0] == '[') {
-      if (seq[1] >= '0' && seq[1] <= '9') {
-        if (read(STDIN_FILENO, &seq[2], 1) != 1) return '\x1b';
-        // In sequences like ESC [ 1 ; 5 C, the modifier precedes the
-        // direction letter. 2 means Shift, 5 means Ctrl and 6 means both.
-        if (seq[2] == ';') {
-          if (read(STDIN_FILENO, &seq[3], 1) != 1) return '\x1b';
-          if (seq[3] == '5') {
-            if (read(STDIN_FILENO, &seq[4], 1) != 1) return '\x1b';
-            switch (seq[4]) {
-              case 'A': return CTRL_ARROW_UP;
-              case 'B': return CTRL_ARROW_DOWN;
-              case 'C': return CTRL_ARROW_RIGHT;
-              case 'D': return CTRL_ARROW_LEFT;
-            }
-          }
-          if (seq[3] == '2') {
-            if (read(STDIN_FILENO, &seq[4], 1) != 1) return '\x1b';
-            switch (seq[4]) {
-              case 'A': return SHIFT_ARROW_UP;
-              case 'B': return SHIFT_ARROW_DOWN;
-              case 'C': return SHIFT_ARROW_RIGHT;
-              case 'D': return SHIFT_ARROW_LEFT;
-            }
-          }
-          if (seq[3] == '6') {
-            if (read(STDIN_FILENO, &seq[4], 1) != 1) return '\x1b';
-            switch (seq[4]) {
-              case 'A': return ARROW_UP;
-              case 'B': return ARROW_DOWN;
-              case 'C': return CTRL_SHIFT_ARROW_RIGHT;
-              case 'D': return CTRL_SHIFT_ARROW_LEFT;
-            }
-          }
-        }
-        if (seq[2] == '~') {
-          switch (seq[1]) {
-            case '1': return HOME_KEY;
-            case '3': return DEL_KEY;
-            case '4': return END_KEY;
-            case '5': return PAGE_UP;
-            case '6': return PAGE_DOWN;
-            case '7': return HOME_KEY;
-            case '8': return END_KEY;
-          }
-        }
-      } else {
-        switch (seq[1]) {
-          case 'A': return ARROW_UP;
-          case 'B': return ARROW_DOWN;
-          case 'C': return ARROW_RIGHT;
-          case 'D': return ARROW_LEFT;
-          case 'H': return HOME_KEY;
-          case 'F': return END_KEY;
-        }
-      }
-    } else if (seq[0] == 'O') {
-      switch (seq[1]) {
-        case 'H': return HOME_KEY;
-        case 'F': return END_KEY;
-      }
-    }
-
-    return '\x1b';
-  } else {
-    return c;
+  if (c != 27) return c;
+  char introducer;
+  if (read(STDIN_FILENO, &introducer, 1) != 1) return 27;
+  if (introducer != '[' && introducer != 'O') return UNKNOWN_KEY;
+  char seq[64];
+  for (size_t n = 0;; ++n) {
+    char ch;
+    if (read(STDIN_FILENO, &ch, 1) != 1) return UNKNOWN_KEY;
+    if (n < sizeof(seq)) seq[n] = ch;
+    if (ch >= '@' && ch <= '~')
+      return n < sizeof(seq) ? decodeSequence({seq, n + 1}) : UNKNOWN_KEY;
   }
 }
 
@@ -550,33 +494,7 @@ void editorFreeRow(erow *row) {
   free(row->hl);
 }
 
-void editorDelRow(int at) {
-  if (at < 0 || at >= E.numrows) return;
-  editorFreeRow(&E.row[at]);
-  memmove(&E.row[at], &E.row[at + 1], sizeof(erow) * (E.numrows - at - 1));
-  for (int j = at; j < E.numrows - 1; j++) E.row[j].idx--;
-  E.numrows--;
-  editorUpdateSyntax(at);
-  markEdited();
-}
-
-static void editorRowInsertString(erow *row, int at, const char *text, size_t len) {
-  if (at < 0 || at > row->size) at = row->size;
-  row->chars = (char*)realloc(row->chars, row->size + len + 1);
-  if (!row->chars) die("realloc");
-  memmove(row->chars + at + len, row->chars + at, row->size - at + 1);
-  memcpy(row->chars + at, text, len);
-  row->size += len;
-  editorUpdateRow(row);
-  markEdited();
-}
-
-static void eraseBytes(erow *row, int start, int end) {
-  memmove(row->chars + start, row->chars + end, row->size - end + 1);
-  row->size -= end - start;
-  editorUpdateRow(row);
-  markEdited();
-}
+#include "history.h"
 
 /*** editor operations ***/
 
@@ -587,90 +505,73 @@ static void mirrorEdit(int from, int to, const char *insert, int len) {
     return;
   auto target = tex::mirrorTarget(E.row, E.numrows, E.cy, from, to);
   if (!target) return;
-  erow *row = &E.row[target->row];
-  if (insert) editorRowInsertString(row, target->byte, insert, len);
-  else eraseBytes(row, target->byte, target->byte + to - from);
+  replaceBytes(target->row, target->byte, to - from,
+               insert ? std::string_view(insert, len) : std::string_view{});
 }
 
 void editorInsertChar(int c) {
-  if (E.cy == E.numrows) editorInsertRow(E.numrows, (char*)"", 0);
+  if (E.cy == E.numrows) replaceRows(E.numrows, 0, "\n");
   char bytes[4];
   int len = utf8::encode(c, bytes);
   int at = E.cx;
   mirrorEdit(at, at, bytes, len);
-  editorRowInsertString(&E.row[E.cy], at, bytes, len);
+  replaceBytes(E.cy, at, 0, {bytes, (size_t)len});
   E.cx += len;
   snapCursor();
 }
 
 void editorInsertNewline() {
   if (E.cx == 0) {
-    editorInsertRow(E.cy, (char*)"", 0);
+    replaceRows(E.cy, 0, "\n");
   } else {
-    erow *row = &E.row[E.cy];
-    editorInsertRow(E.cy + 1, &row->chars[E.cx], row->size - E.cx);
-    // Inserting the suffix can reallocate E.row. Look up the original
-    // line again before truncating it at the split point.
-    row = &E.row[E.cy];
-    row->size = E.cx;
-    row->chars[row->size] = '\0';
-    editorUpdateRow(row);
+    std::string split(sourceLine(E.cy));
+    split.insert(E.cx, 1, '\n');
+    replaceRows(E.cy, 1, split + "\n");
   }
-  E.cy++;
+  ++E.cy;
   E.cx = 0;
 }
 
-// Clipboard text and generated TeX are literal data, never keyboard commands.
+// Literal data never dispatches keyboard commands. Keep the existing
+// one-shift insertion even for a paste spanning thousands of lines.
 static bool editorInsertText(const char *text) {
   if (!*text) return false;
-  int start = E.cy;
-  bool atEnd = start == E.numrows;
-  // Keep the original buffers alive across a possible E.row reallocation.
-  erow original = atEnd ? erow{} : E.row[start];
+  auto line = sourceLine(E.cy);
   size_t bytes = strlen(text);
-  if (bytes >= (size_t)(INT_MAX - original.size) ||
-      bytes >= (size_t)(INT_MAX - E.numrows)) {
+  if (bytes >= INT_MAX - line.size() || bytes >= (size_t)(INT_MAX - E.numrows)) {
     editorSetStatusMessage("Text too large to insert.");
     return false;
   }
-
-  int breaks = 0;
-  for (const char *p = text; *p; ++p) {
-    if (*p == '\r' || *p == '\n') ++breaks;
-    if (*p == '\r' && p[1] == '\n') ++p;
+  bool atEnd = E.cy == E.numrows;
+  if (!atEnd && !strpbrk(text, "\r\n")) {
+    replaceBytes(E.cy, E.cx, 0, text);
+    E.cx += bytes;
+  } else {
+    std::string block(line.substr(0, E.cx));
+    int last = E.cy, col = E.cx;
+    bool virtualEnd = atEnd;
+    while (*text) {
+      size_t n = strcspn(text, "\r\n");
+      if (n) virtualEnd = false;
+      block.append(text, n);
+      col += n;
+      text += n;
+      if (*text) {
+        if (text[0] == '\r' && text[1] == '\n') ++text;
+        ++text;
+        block += '\n';
+        ++last;
+        col = 0;
+      }
+    }
+    block += line.substr(E.cx);
+    if (!virtualEnd) block += '\n';
+    replaceRows(E.cy, !atEnd, block);
+    E.cy = last;
+    E.cx = col;
   }
-  // At virtual EOF, inserting only line breaks leaves the cursor on the
-  // virtual line. Once text is inserted, its row can be split as usual.
-  int added = breaks;
-  if (atEnd && text[strspn(text, "\r\n")]) ++added;
-  openRowGap(start, added);
-  int last = start + breaks;
-  for (int i = start; i <= last && i < E.numrows; ++i) {
-    size_t len = strcspn(text, "\r\n");
-    int prefix = i == start ? E.cx : 0;
-    int suffix = i == last ? original.size - E.cx : 0;
-    erow *row = newRow(i, prefix + len + suffix);
-    if (prefix) memcpy(row->chars, original.chars, prefix);
-    memcpy(row->chars + prefix, text, len);
-    if (suffix) memcpy(row->chars + prefix + len, original.chars + E.cx, suffix);
-    renderRow(row);
-    if (i == last) E.cx = prefix + len;
-    text += len;
-    if (*text == '\r' && text[1] == '\n') ++text;
-    if (*text) ++text;
-  }
-
-  // The unchanged suffix previously inherited the original row's state.
-  if (!atEnd) {
-    E.row[last].state = original.state;
-    E.row[last].analysed = true;
-  }
-  editorFreeRow(&original);
-  E.cy = last;
   snapCursor();
   clearHighlight();
-  markEdited();
-  editorUpdateSyntax(start, last);
   return true;
 }
 
@@ -708,34 +609,27 @@ void editorDelChar() {
     int end = E.cx;
     E.cx = utf8::previous(row->chars, end);
     mirrorEdit(E.cx, end, NULL, 0);
-    eraseBytes(row, E.cx, end);
+    replaceBytes(E.cy, E.cx, end - E.cx, {});
   } else {
     E.cx = E.row[E.cy - 1].size;
-    editorRowInsertString(&E.row[E.cy - 1], E.cx, row->chars, row->size);
-    editorDelRow(E.cy);
-    E.cy--;
+    std::string joined(sourceLine(E.cy - 1));
+    joined += sourceLine(E.cy);
+    replaceRows(--E.cy, 2, joined + "\n");
   }
   snapCursor();
 }
 
-// Delete the original byte range in one splice. Repeated Backspace could
-// merge combining marks across the cut and then remove unselected text.
 static void eraseSelection(Position start, Position end) {
   E.cy = start.row;
   E.cx = start.byte;
-  erow *first = &E.row[start.row];
-  if (end.row == E.numrows && !start.byte) {
-    while (E.numrows > start.row) editorDelRow(E.numrows - 1);
-  } else if (start.row == end.row) {
+  if (start.row == end.row) {
     mirrorEdit(start.byte, end.byte, NULL, 0);
-    eraseBytes(first, start.byte, end.byte);
+    replaceBytes(E.cy, E.cx, end.byte - start.byte, {});
   } else {
-    eraseBytes(first, start.byte, first->size);
-    if (end.row < E.numrows) {
-      erow *last = &E.row[end.row];
-      editorRowInsertString(first, start.byte, last->chars + end.byte, last->size - end.byte);
-    }
-    for (int y = end.row; y > start.row; --y) editorDelRow(y);
+    std::string joined(sourceLine(start.row).substr(0, start.byte));
+    if (end.row < E.numrows) joined += sourceLine(end.row).substr(end.byte);
+    if (end.row < E.numrows || start.byte) joined += '\n';
+    replaceRows(start.row, end.row - start.row + (end.row < E.numrows), joined);
   }
   snapCursor();
 }
@@ -759,19 +653,6 @@ char *editorRowsToString(int *buflen) {
     p++;
   }
   return buf;
-}
-
-// Only newly created figures need importing. Existing SVGs travel with
-// the archive and never have their names interpreted by a shell.
-static char *pendingFigures = NULL;
-
-void addFigureName(const char *name) {
-  size_t used = pendingFigures ? strlen(pendingFigures) : 0;
-  char *names = (char*)realloc(pendingFigures, used + strlen(name) + 2);
-  if (!names) die("realloc");
-  pendingFigures = names;
-  strcpy(names + used, name);
-  strcat(names, "\n");
 }
 
 // Pass each document path as one argument. No shell interprets the user's
@@ -990,15 +871,18 @@ static bool saveDocument(const char *filename, const char *mode, FILE *source, F
   if (!written || fflush(source) != 0) return false;
   rewind(source);
 
-  // Older installed helpers can return success without compiling anything.
-  return runTool(source, log, "TeX-edit-compile", mode, filename,
-                 pendingFigures ? pendingFigures : "") &&
-         fseek(log, 0, SEEK_END) == 0 && ftell(log) > 0;
+  // Use a distinct Save As operation so an older helper cannot silently
+  // create a fresh archive without the original document's figures.
+  const char *figures = pendingFigures.c_str();
+  bool ok = E.filename && filename != E.filename
+      ? runTool(source, log, "TeX-edit-compile", "--save-as", E.filename, mode, filename, figures)
+      : runTool(source, log, "TeX-edit-compile", mode, filename, figures);
+  return ok && fseek(log, 0, SEEK_END) == 0 && ftell(log) > 0;
 }
 
-// Only the first save chooses a destination. Once the document has a
-// filename, Ctrl-S updates its archive and keeps the embedded figures.
-static const char *firstSaveMode(const char *filename) {
+// A first save, Save As and PDF export all choose a destination. A
+// subsequent Ctrl-S updates the active document directly.
+static const char *destinationMode(const char *filename) {
   struct stat info;
   if (lstat(filename, &info) == -1) {
     if (errno == ENOENT) return "--new";
@@ -1018,8 +902,8 @@ static const char *firstSaveMode(const char *filename) {
   return NULL;
 }
 
-void editorSave() {
-  char *filename = E.filename;
+void editorSave(bool saveAs) {
+  char *filename = saveAs ? nullptr : E.filename;
   const char *mode = "--save";
   if (!filename) {
     filename = editorPrompt("Save as: %s");
@@ -1028,7 +912,7 @@ void editorSave() {
       editorSetStatusMessage("Save aborted");
       return;
     }
-    mode = firstSaveMode(filename);
+    mode = destinationMode(filename);
     if (!mode) {
       free(filename);
       return;
@@ -1040,14 +924,13 @@ void editorSave() {
   // filename and clear pending edits only after the helper writes the file.
   // On failure, keep the edits and figure names available for a retry.
   if (source && log && saveDocument(filename, mode, source, log)) {
+    if (filename != E.filename) free(E.filename);
     E.filename = filename;
-    free(pendingFigures);
-    pendingFigures = NULL;
-    E.dirty = 0;
+    rememberSave();
     rewind(log);
     readTeXLog(log);
   } else {
-    if (!E.filename) free(filename);
+    if (E.filename != filename) free(filename);
     if (log) {
       rewind(log);
       readTeXLog(log, false);
@@ -1106,7 +989,8 @@ void openInkscape() {
     free(name);
     return;
   }
-  addFigureName(name);
+  transaction.addedFigure = std::string(name) + "\n";
+  pendingFigures += transaction.addedFigure;
   if (!runTool(NULL, NULL, "inkscape", name))
     editorSetStatusMessage("Figure created, but Inkscape could not open it.");
   else
@@ -1163,7 +1047,27 @@ void editorScroll() {
   }
 }
 
+#include "search.h"
+
+static int helpOffset = -1, helpCount;
+
+static void drawHelp(abuf *ab) {
+  int shown = 0;
+  helpCount = 0;
+  for (const auto &binding : bindings) {
+    if (!binding.label || helpCount++ < helpOffset || shown >= E.screenrows) continue;
+    char line[160];
+    int n = snprintf(line, sizeof(line), "%-22s %s%s", binding.label,
+                     binding.action == Action::Reserved ? "[reserved] " : "", binding.description);
+    abAppend(ab, line, std::min(n, E.screencols));
+    abAppend(ab, "\x1b[K\r\n", 5);
+    ++shown;
+  }
+  while (shown++ < E.screenrows) abAppend(ab, "\x1b[K\r\n", 5);
+}
+
 void editorDrawRows(struct abuf *ab) {
+  if (helpOffset >= 0) return drawHelp(ab);
   int y;
   for (y = 0; y < E.screenrows; y++) {
     int filerow = y + E.rowoff;
@@ -1219,6 +1123,8 @@ void editorDrawRows(struct abuf *ab) {
         unsigned char c = *text;
         bool control = c < 32 || c == 127;
         bool reverse = control || highlightMark(filerow, start);
+        bool underline = !reverse && searchHighlight({filerow, start});
+        if (underline) abAppend(ab, "\x1b[4m", 4);
         if (reverse) abAppend(ab, "\x1b[7m", 4);
         if (control) {
           char sym = c <= 26 ? '@' + c : '?';
@@ -1228,7 +1134,7 @@ void editorDrawRows(struct abuf *ab) {
         } else {
           abAppend(ab, text, i - start);
         }
-        if (reverse) {
+        if (reverse || underline) {
           abAppend(ab, "\x1b[m", 3);
           currentColor = 39;
         }
@@ -1426,12 +1332,11 @@ char *editorPrompt(const char *prompt, const char *(*validate)(const char *)) {
 // Swap the source text while keeping each row's index in place. Rebuild
 // both rendered rows because their syntax depends on the preceding line.
 void swapRow(int a , int b){
-  std::swap(E.row[a].size, E.row[b].size);
-  std::swap(E.row[a].chars, E.row[b].chars);
-  renderRow(&E.row[a]);
-  renderRow(&E.row[b]);
-  editorUpdateSyntax(std::min(a, b), std::max(a, b));
-  markEdited();
+  int first = std::min(a, b);
+  std::string swapped(sourceLine(first + 1));
+  swapped += '\n';
+  swapped += sourceLine(first);
+  replaceRows(first, 2, swapped + "\n");
 }
 
 // Shift uses the same grapheme and cell movements as the ordinary arrows.
@@ -1544,186 +1449,175 @@ void editorMoveCursor(int key) {
   }
 }
 
-void editorProcessKeypress(int c) {
+#include "editing.h"
+
+static void shortcutHelp() {
+  helpOffset = 0;
+  while (true) {
+    editorSetStatusMessage("F1 Shortcuts | Up/Down, PgUp/PgDn scroll | Esc close");
+    editorRefreshScreen();
+    int key = editorReadKey();
+    if (key == 27 || key == F1 || key == '\r') break;
+    int page = std::max(1, E.screenrows);
+    if (key == HOME_KEY) helpOffset = 0;
+    if (key == END_KEY) helpOffset = helpCount;
+    if (key == ARROW_UP) --helpOffset;
+    if (key == ARROW_DOWN) ++helpOffset;
+    if (key == PAGE_UP) helpOffset -= page;
+    if (key == PAGE_DOWN) helpOffset += page;
+    helpOffset = std::clamp(helpOffset, 0, std::max(0, helpCount - page));
+  }
+  helpOffset = -1;
+  editorSetStatusMessage("");
+}
+
+static void quitEditor(bool force) {
+  if (E.dirty && !force) {
+    editorSetStatusMessage("Discard unsaved changes and quit? [y/N]  Esc cancels");
+    editorRefreshScreen();
+    int key = editorReadKey();
+    if (key != 'y' && key != 'Y') {
+      editorSetStatusMessage("Quit cancelled.");
+      return;
+    }
+  }
+  write(STDOUT_FILENO, "\x1b[2J\x1b[H", 7);
+  exit(0);
+}
+
+static void extractPDF() {
+  if (!E.filename) {
+    editorSetStatusMessage("Save with Ctrl-S before exporting.");
+    return;
+  }
+  std::string target(E.filename);
+  auto dot = target.rfind('.');
+  if (dot != target.npos && target.find('/', dot) == target.npos) target.resize(dot);
+  target += "(PDF-only).pdf";
+  auto mode = destinationMode(target.c_str());
+  if (!mode) return;
+  if (!runTool(nullptr, nullptr, "TeX-edit-extractPDF", E.filename, target.c_str(), mode))
+    editorSetStatusMessage("PDF export failed.");
+  else
+    editorSetStatusMessage("Exported saved document to %s", target.c_str());
+}
+
+static void dispatch(Action action, int c) {
   Position start, end;
-  switch (c) {
-    case INVALID_UTF8:
-      editorSetStatusMessage("Ignored invalid UTF-8 input.");
-      break;
-    case '\r':
-      clearHighlight();
-      editorInsertNewline();
-      break;
-
-    case CTRL_KEY('A'):
-      break;
-
-    case CTRL_KEY('B'):
-      break;
-
-    case CTRL_KEY('C'):
-      if (!selection(start, end)) {
-        editorSetStatusMessage("Nothing to copy.");
-      } else  {
-        editorCopy(start, end);
-      }
-      break;
-
-    case CTRL_KEY('D'):
-      clearHighlight();
-      break;
-
-    case CTRL_KEY('E'):
-    case CTRL_KEY('L'):
-    case CTRL_KEY('O'):
+  switch (action) {
+    case Action::Help: shortcutHelp(); break;
+    case Action::Quit: quitEditor(false); break;
+    case Action::Discard: quitEditor(true); break;
+    case Action::Save: case Action::SaveAs: editorSave(action == Action::SaveAs); break;
+    case Action::Extract: extractPDF(); break;
+    case Action::Compile: case Action::Log: case Action::Viewer:
       if (!E.filename)
         editorSetStatusMessage("Save the file with Ctrl-S before using Ctrl-%c.", '@' + c);
-      else if (c == CTRL_KEY('E')) compileOnly();
-      else if (c == CTRL_KEY('L')) viewTeXLog();
+      else if (action == Action::Compile) compileOnly();
+      else if (action == Action::Log) viewTeXLog();
       else openPDF();
       break;
-
-    case CTRL_KEY('F'):
-      break;
-
-    case CTRL_KEY('G'):
-      break;
-
-    case CTRL_KEY('J'):
-      break;
-
-    case CTRL_KEY('K'):
-      openInkscape();
-      break;
-
-    case CTRL_KEY('N'):
-      break;
-
-    case CTRL_KEY('P'):
-      write(STDOUT_FILENO, "\x1b[2J", 4);
-      write(STDOUT_FILENO, "\x1b[H", 3);
-      exit(0);
-      break;
-
-    case CTRL_KEY('Q'):
-      if (E.dirty == 0) {
-        write(STDOUT_FILENO, "\x1b[2J", 4);
-        write(STDOUT_FILENO, "\x1b[H", 3);
-        exit(0);
-      } else {
-        editorSetStatusMessage("File has unsaved changes. Press Ctrl-P to force quit or Ctrl-S to save.");
-      }
-      break;
-
-    case CTRL_KEY('R'):
-      editorMoveCursor(ARROW_LEFT);
-      break;
-
-    case CTRL_KEY('S'):
-      editorSave();
-      break;
-
-    case CTRL_KEY('T'):
-      break;
-
-    case CTRL_KEY('U'):
-      break;
-
-    case CTRL_KEY('V'):
-      editorPaste();
-      break;
-
-    case CTRL_KEY('W'):
-      break;
-
-    case CTRL_KEY('X'):
+    case Action::Figure: openInkscape(); break;
+    case Action::Undo: case Action::Redo: replay(action == Action::Redo); break;
+    case Action::Copy: case Action::Cut:
       if (!selection(start, end)) {
-        editorSetStatusMessage("Nothing to cut.");
-      } else if (editorCopy(start, end)) {
-        editorProcessKeypress(BACKSPACE);
-      }
-      break;
-
-    case CTRL_KEY('Y'):
-      break;
-
-    case CTRL_KEY('Z'):
-      break;
-
-    case CTRL_ARROW_UP:
-    case CTRL_ARROW_DOWN:
-    case CTRL_ARROW_LEFT:
-    case CTRL_ARROW_RIGHT:
-      editorCtrlMoveCursor(c);
-      clearHighlight();
-      break;
-
-    case SHIFT_ARROW_UP:
-    case SHIFT_ARROW_DOWN:
-    case SHIFT_ARROW_LEFT:
-    case SHIFT_ARROW_RIGHT:
-      editorShiftMoveCursor(c);
-      break;
-
-    case CTRL_SHIFT_ARROW_LEFT:
-    case CTRL_SHIFT_ARROW_RIGHT:
-      moveWord(c == CTRL_SHIFT_ARROW_RIGHT, true);
-      break;
-
-    case '\t':
-      completeOrTab();
-      clearHighlight();
-      break;
-
-    case HOME_KEY:
-      E.cx = 0;
-      clearHighlight();
-      break;
-
-    case END_KEY:
-      if (E.cy < E.numrows) {
-        E.cx = E.row[E.cy].size;
+        editorSetStatusMessage("Nothing to %s.", action == Action::Cut ? "cut" : "copy");
+      } else if (editorCopy(start, end) && action == Action::Cut) {
+        eraseSelection(start, end);
         clearHighlight();
       }
       break;
-
-    case BACKSPACE:
-    case CTRL_KEY('H'):
-    case DEL_KEY:
-      if (selection(start, end)) {
-        eraseSelection(start, end);
-      } else {
+    case Action::Paste: editorPaste(); break;
+    case Action::SelectAll:
+      restoreCaret({{E.numrows, 0}, {0, 0}, E.numrows > 0});
+      break;
+    case Action::Cancel:
+      clearHighlight();
+      editorSetStatusMessage("");
+      break;
+    case Action::Find: case Action::Replace: searchPrompt(action == Action::Replace); break;
+    case Action::Next: case Action::Previous: findAgain(action == Action::Previous); break;
+    case Action::GoTo: goToLine(); break;
+    case Action::Tab:
+      if (selection(start, end)) editLines(action);
+      else { completeOrTab(); clearHighlight(); }
+      break;
+    case Action::Comment: case Action::Uncomment: case Action::Toggle: case Action::Unindent:
+      editLines(action);
+      break;
+    case Action::Bold: wrapText("\\textbf{", "}"); break;
+    case Action::Underline: wrapText("\\underline{", "}"); break;
+    case Action::Italic: wrapText("\\textit{", "}"); break;
+    case Action::InlineMath: wrapText("\\(", "\\)", true); break;
+    case Action::DisplayMath: wrapText("\\[", "\\]", true); break;
+    case Action::Label: wrapText("\\label{", "}"); break;
+    case Action::Reference: wrapText("\\ref{", "}"); break;
+    case Action::Citation: wrapText("\\cite{", "}"); break;
+    case Action::Surround: surround(); break;
+    case Action::Jump: case Action::Rename: environmentCommand(action == Action::Rename); break;
+    case Action::Word: case Action::Swap:
+      editorCtrlMoveCursor(c);
+      clearHighlight();
+      break;
+    case Action::Move:
+      editorMoveCursor(c);
+      clearHighlight();
+      break;
+    case Action::Select: editorShiftMoveCursor(c); break;
+    case Action::SelectWord: moveWord(c == CTRL_SHIFT_ARROW_RIGHT, true); break;
+    case Action::HomeEnd:
+      E.cx = c == END_KEY && E.cy < E.numrows ? E.row[E.cy].size : 0;
+      clearHighlight();
+      break;
+    case Action::Page:
+      moveToRow(c == PAGE_UP ? E.rowoff - E.screenrows : E.rowoff + 2 * E.screenrows - 1);
+      clearHighlight();
+      break;
+    case Action::Newline:
+      clearHighlight();
+      editorInsertNewline();
+      break;
+    case Action::Delete:
+      if (selection(start, end)) eraseSelection(start, end);
+      else {
         if (c == DEL_KEY) editorMoveCursor(ARROW_RIGHT);
         editorDelChar();
       }
       clearHighlight();
       break;
-
-    case PAGE_UP:
-    case PAGE_DOWN:
-      moveToRow(c == PAGE_UP ? E.rowoff - E.screenrows
-                             : E.rowoff + 2 * E.screenrows - 1);
-      clearHighlight();
-      break;
-
-    case ARROW_UP:
-    case ARROW_DOWN:
-    case ARROW_LEFT:
-    case ARROW_RIGHT:
-      editorMoveCursor(c);
-      clearHighlight();
-      break;
-
-    case '\x1b':
-      break;
-    case 29:
-      break;
-
-    default:
+    case Action::Text:
       editorInsertChar(c);
       clearHighlight();
       break;
+    case Action::Invalid: editorSetStatusMessage("Ignored invalid UTF-8 input."); break;
+    case Action::Reserved: editorSetStatusMessage("Reserved: %s", bindingFor(c)->description); break;
+    case Action::Ignore: case Action::Prefix: break;
   }
+}
+
+void editorProcessKeypress(int c) {
+  const Binding *binding = bindingFor(c);
+  if (binding && binding->action == Action::Prefix) {
+    editorSetStatusMessage("Ctrl+T: C/U comment/uncomment  B surround  S save as  E export  Q discard  ? help");
+    editorRefreshScreen();
+    int key = editorReadKey();
+    if (key == 27) {
+      editorSetStatusMessage("");
+      joinTyping = false;
+      return;
+    }
+    if (key == F1) c = F1;
+    else c = key >= 0 && key < 128 ? chord(toupper(key)) : UNKNOWN_KEY;
+    binding = bindingFor(c);
+    editorSetStatusMessage(binding ? "" : "Unknown shortcut. Press F1 for help.");
+  }
+  Action action = binding ? binding->action :
+      (c >= 32 && c <= 0x10ffff ? Action::Text : Action::Ignore);
+  startEdit();
+  dispatch(action, c);
+  flushChanges();
+  bool typing = action == Action::Text && (c >= 128 || isalnum(c) || c == '_');
+  finishEdit(typing);
 }
 
 /*** init ***/
@@ -1766,7 +1660,7 @@ int main(int argc, char *argv[]) {
     return 1;
   }
   
-  editorSetStatusMessage("HELP: Ctrl-S = save | Ctrl-Q = quit");
+  editorSetStatusMessage("F1 = shortcuts | Ctrl-S = save | Ctrl-Q = quit");
 
   signal(SIGWINCH, [](int) { resized = 1; });
 

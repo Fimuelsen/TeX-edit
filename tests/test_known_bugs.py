@@ -56,7 +56,7 @@ class KnownBugTests(ProjectTest):
         self.assertIn("Copy failed", editor.message)
         self.assertEqual(editor.lines[:2], ["Xfirst", "second"])
         self.assertIn("(modified)", editor.status)
-        editor.quit(ctrl("p"))
+        editor.quit(ctrl("t") + "q")
 
     def long_document(self, clipboard=False):
         # Short lines keep the fixture small while exercising the
@@ -72,13 +72,13 @@ class KnownBugTests(ProjectTest):
         editor = self.long_document()
         editor.press("X")
         self.assertEqual(editor.lines[2], "XBody")
-        editor.quit(ctrl("p"))
+        editor.quit(ctrl("t") + "q")
 
     def test_04_short_paste_near_top_of_long_document(self):
         editor = self.long_document(clipboard="A short line.")
         editor.press(ctrl("v"))
         self.assertEqual(editor.lines[2], "A short line.Body")
-        editor.quit(ctrl("p"))
+        editor.quit(ctrl("t") + "q")
 
     def test_04_bulk_paste_near_top_of_long_document(self):
         # Exceeds a typical pipe buffer. Shifting the 200,000 following
@@ -90,7 +90,7 @@ class KnownBugTests(ProjectTest):
         self.assertEqual(editor.cursor[1], 5)
         editor.press(DOWN)
         self.assertEqual(editor.lines[editor.cursor[0] - 1], "x")
-        editor.quit(ctrl("p"))
+        editor.quit(ctrl("t") + "q")
 
     def test_04_math_delimiter_can_change_every_following_line(self):
         editor = self.long_document()
@@ -108,7 +108,7 @@ class KnownBugTests(ProjectTest):
         self.assertIn("\x1b[32mx", editor.raw[3])
         editor.press(ctrl("h"))
         self.assertNotIn("\x1b[32m", editor.raw[3])
-        editor.quit(ctrl("p"))
+        editor.quit(ctrl("t") + "q")
 
     def check_unnamed_shortcut(self, key):
         editor = self.open_editor()
@@ -121,7 +121,7 @@ class KnownBugTests(ProjectTest):
         self.assertFalse((self.cwd / "viewer.args").exists())
         self.assertEqual(editor.lines[0], before)
         self.assertIn("(modified)", editor.status)
-        editor.quit(ctrl("p"))
+        editor.quit(ctrl("t") + "q")
 
     # Each shortcut needs its own process so one crash cannot mask another.
     def test_05_view_pdf_before_first_save(self):
@@ -211,7 +211,7 @@ class KnownBugTests(ProjectTest):
         block = self.clipboard_block()
         editor = self.edit(article("Body"), clipboard=block)
         editor.press(DOWN, DOWN, ctrl("v"), ctrl("s"))
-        editor.quit(ctrl("p"))
+        editor.quit(ctrl("t") + "q")
         self.assertEqual(self.saved_source(), article(block + "Body").encode())
 
     def test_08_copy_and_paste_entire_large_selection_in_editor(self):
@@ -220,7 +220,7 @@ class KnownBugTests(ProjectTest):
         editor.press(DOWN, DOWN, *([SHIFT_DOWN] * block.count("\n")), ctrl("c"))
         self.assertIn("Copy successful", editor.message)
         editor.press(ctrl("d"), ctrl("v"), ctrl("s"))
-        editor.quit(ctrl("p"))
+        editor.quit(ctrl("t") + "q")
         self.assertEqual(self.saved_source(), article(block + block + "Body").encode())
 
     def test_08_failed_or_invalid_paste_leaves_document_unchanged(self):
@@ -246,14 +246,14 @@ class KnownBugTests(ProjectTest):
         expression = "\\frac\t{1}{2}"
         editor = self.edit(article("$$"), clipboard=expression)
         editor.press(DOWN, DOWN, RIGHT, ctrl("v"), ctrl("s"))
-        editor.quit(ctrl("p"))
+        editor.quit(ctrl("t") + "q")
         # Tabs and spaces look identical on screen. Check the stored bytes.
         self.assertEqual(self.saved_source(), article("$" + expression + "$").encode())
 
     def test_11_pasting_tabs_clears_a_pending_completion(self):
         editor = self.edit(article("Draft % "), clipboard="\t\t")
         editor.press(DOWN, DOWN, END, r"\xr", ctrl("v"), "\t", "name", ctrl("s"))
-        editor.quit(ctrl("p"))
+        editor.quit(ctrl("t") + "q")
         self.assertEqual(self.saved_source(), article("Draft % \\xr\t\t\tname").encode())
 
     def test_11_manual_tab_after_pasted_prefix_still_completes(self):
@@ -262,13 +262,13 @@ class KnownBugTests(ProjectTest):
         self.assertEqual(editor.lines[0], r"\xr")
         editor.press("\t", "f")
         self.assertEqual(editor.lines[0], r"\xrightarrow{f}")
-        editor.quit(ctrl("p"))
+        editor.quit(ctrl("t") + "q")
 
     def test_11_copy_paste_preserves_the_original_tab_byte(self):
         editor = self.edit(article("A\tB\nC"), clipboard=True)
         editor.press(DOWN, DOWN, END, SHIFT_LEFT, SHIFT_LEFT, SHIFT_LEFT, ctrl("c"))
         editor.press(DOWN, END, ctrl("v"), ctrl("s"))
-        editor.quit(ctrl("p"))
+        editor.quit(ctrl("t") + "q")
         self.assertEqual(self.saved_source(), article("A\tB\nCA\tB").encode())
 
     def test_12_renaming_outer_environment_preserves_inner_pair(self):

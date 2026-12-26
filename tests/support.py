@@ -48,7 +48,8 @@ class ProjectTest(unittest.TestCase):
         cls.addClassCleanup(build.cleanup)
         cls.bin = Path(build.name).resolve()
         for name in ("Makefile", "utf8.h", "tex_tokens.h", "tex_commands.h",
-                     "tex_environments.h", "autocomplete.h"):
+                     "tex_environments.h", "autocomplete.h", "shortcuts.h",
+                     "history.h", "editing.h", "search.h"):
             shutil.copyfile(ROOT / name, cls.bin / name)
         stage(ROOT / "TeX-editor.cpp", cls.bin / "TeX-editor.cpp")
         subprocess.run(["make", "-s", "TeX-edit"], cwd=cls.bin, check=True)

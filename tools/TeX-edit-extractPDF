@@ -1,20 +1,40 @@
 #!/bin/bash
-if [[ ! -f $1 ]]; then
-	echo "Incorrect filename: $1 does not exist."
-	exit
+# Compile the saved source privately. Publish only a complete standalone PDF.
+set -e
+input=$1
+if [[ ! -f $input ]]; then
+    echo "Incorrect filename: $input does not exist." >&2
+    exit 1
 fi
-if test -d /tmp/TeX-edit; then 
-	echo "Using /tmp/TeX-edit."
-else 
-	mkdir /tmp/TeX-edit
+if [[ $# == 1 ]]; then
+    target="${input%.*}(PDF-only).${input##*.}"
+elif [[ $# == 3 && ( $3 == --new || $3 == --replace ) ]]; then
+    target=$2
+else
+    echo "Usage: TeX-edit-extractPDF filename.pdf" >&2
+    exit 1
 fi
-# The stored PDF also contains the ZIP data. Recompile the embedded source
-# to get a standalone PDF and leave the editable document in place.
-unzip -o -- "$1" -d /tmp/TeX-edit/ || exit 1
-pdflatex --shell-escape -output-directory=/tmp/TeX-edit/ /tmp/TeX-edit/main.tex
-extension="${1##*.}"
-filename="${1%.*}"
-cp /tmp/TeX-edit/main.pdf "$filename(PDF-only).$extension"
-rm /tmp/TeX-edit/main.log /tmp/TeX-edit/main.aux /tmp/TeX-edit/main.tex /tmp/TeX-edit/figurenames.dat
-rm /tmp/TeX-edit/main.pdf
-exit
+if [[ $input -ef $target ]]; then
+    echo "Refusing to overwrite the editable document." >&2
+    exit 1
+fi
+work=$(mktemp -d)
+output=
+cleanup() {
+    rm -rf -- "$work"
+    if [[ -n $output ]]; then rm -f -- "$output"; fi
+}
+trap cleanup EXIT
+unzip -qo -- "$input" -d "$work"
+rm -f -- "$work/main.pdf"
+TEXINPUTS="$work:${TEXINPUTS:-}" pdflatex --shell-escape -interaction=nonstopmode \
+    -output-directory="$work" "$work/main.tex"
+[[ -s $work/main.pdf ]]
+output=$(mktemp -- "$target.XXXXXX")
+cp -- "$work/main.pdf" "$output"
+if [[ $3 == --new ]]; then
+    ln -T -- "$output" "$target"
+else
+    mv -fT -- "$output" "$target"
+    output=
+fi

@@ -40,9 +40,9 @@ class EditorTests(ProjectTest):
         original = (self.cwd / "note.pdf").read_bytes()
         editor.press(END, " changed", ctrl("q"))
         self.assertIn("unsaved changes", editor.message)
-        self.assertIn("Ctrl-P", editor.message)
+        self.assertIn("[y/N]", editor.message)
         self.assertEqual(editor.lines[0], "original changed")
-        editor.quit(ctrl("p"))
+        editor.quit("y")
         self.assertEqual((self.cwd / "note.pdf").read_bytes(), original)
 
     def test_insert_delete_split_and_join(self):
@@ -52,7 +52,7 @@ class EditorTests(ProjectTest):
         self.assertEqual(editor.cursor, (2, 1))
         editor.press("\x7f", DELETE, "C")
         self.assertEqual(editor.lines[:2], ["abCd", "next"])
-        editor.press(END, ctrl("r"), ctrl("h"), HOME, ctrl("h"))
+        editor.press(END, LEFT, ctrl("h"), HOME, ctrl("h"))
         self.assertEqual(editor.lines[0], "abd")
         self.assertEqual(editor.cursor, (1, 1))
 
@@ -141,14 +141,14 @@ class EditorTests(ProjectTest):
         editor.press(ctrl("v"))
         self.assertEqual(editor.lines[:2], [first, second])
         self.assertEqual(editor.cursor, (2, len(second) + 1))
-        editor.quit(ctrl("p"))
+        editor.quit(ctrl("t") + "q")
 
     def test_paste_mixed_line_endings_keeps_blank_and_trailing_lines(self):
         editor = self.edit("[]\n", clipboard="one\r\n\r\ntwo\rthree\n")
         editor.press(RIGHT, ctrl("v"))
         self.assertEqual(editor.lines[:5], ["[one", "", "two", "three", "]"])
         self.assertEqual(editor.cursor, (5, 1))
-        editor.quit(ctrl("p"))
+        editor.quit(ctrl("t") + "q")
 
     def test_paste_updates_math_on_inserted_and_following_rows(self):
         editor = self.edit("ab\nnext\n$\nafter\n", clipboard="c\n$\nx")
@@ -158,7 +158,7 @@ class EditorTests(ProjectTest):
         self.assertIn("\x1b[32mxb", editor.raw[2])
         self.assertIn("\x1b[32mnext", editor.raw[3])
         self.assertNotIn("\x1b[32m", editor.raw[5])
-        editor.quit(ctrl("p"))
+        editor.quit(ctrl("t") + "q")
 
     def test_paste_at_virtual_eof(self):
         editor = self.edit("first\n", clipboard="\n\n")
@@ -167,14 +167,14 @@ class EditorTests(ProjectTest):
         self.assertEqual(editor.cursor, (4, 1))
         editor.press("x")
         self.assertEqual(editor.lines[:4], ["first", "", "", "x"])
-        editor.quit(ctrl("p"))
+        editor.quit(ctrl("t") + "q")
 
     def test_multiline_copy_paste_adds_no_extra_newline(self):
         editor = self.edit("one\ntwo\n>\n", clipboard=True)
         editor.press(SHIFT_DOWN, SELECT_RIGHT, ctrl("c"), DOWN, END, ctrl("v"))
         self.assertEqual(editor.lines[:4], ["one", "two", ">one", "two"])
         self.assertEqual(editor.cursor, (4, 4))
-        editor.quit(ctrl("p"))
+        editor.quit(ctrl("t") + "q")
 
     def test_clipboard_copy_cut_paste_in_private_x_server(self):
         editor = self.edit("don't \\alpha\n", clipboard=True)
@@ -189,7 +189,7 @@ class EditorTests(ProjectTest):
         self.assertEqual(editor.lines[0], "don't  don't")
         editor.press(END, " ", ctrl("v"))
         self.assertEqual(editor.lines[0], "don't  don't \\alpha")
-        editor.quit(ctrl("p"))
+        editor.quit(ctrl("t") + "q")
 
     def test_tab_completes_arrow_with_cursor_inside_argument(self):
         editor = self.edit("\n")
@@ -247,7 +247,7 @@ class EditorTests(ProjectTest):
                 self.assertIn("\x1b[32mplain", editor.raw[4])
                 editor.press("\\")
                 self.assertNotIn("\x1b[32m", editor.raw[4])
-                editor.quit(ctrl("p"))
+                editor.quit(ctrl("t") + "q")
 
     def test_escaped_literal_and_mismatched_math_delimiters(self):
         editor = self.edit(r"\\[4pt] \\( \verb|\[| % \(" + "\n" +

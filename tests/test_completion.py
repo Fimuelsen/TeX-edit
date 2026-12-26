@@ -53,10 +53,10 @@ class CompletionTests(ProjectTest):
                 editor = self.edit("\\begin{a}\n" + inner + "\n\\end{a}\n")
                 editor.press(END, LEFT, "*")
                 self.assertEqual(editor.lines[:3], [r"\begin{a*}", inner, r"\end{a}"])
-                editor.quit(ctrl("p"))
+                editor.quit(ctrl("t") + "q")
 
     def test_navigation_drops_hint_and_tab_uses_new_position(self):
-        for key in [END, RIGHT, LEFT, DOWN, PAGE_DOWN, SHIFT_LEFT, ctrl("r")]:
+        for key in [END, RIGHT, LEFT, DOWN, PAGE_DOWN, SHIFT_LEFT]:
             with self.subTest(key=key):
                 editor = self.edit(" tail\nother\n" + "more\n" * 20)
                 editor.press(r"\xr")
@@ -65,7 +65,7 @@ class CompletionTests(ProjectTest):
                 self.assertNotIn("autocomplete", editor.message)
                 editor.press("\t")
                 self.assertNotIn("xrightarrow", "".join(editor.lines))
-                editor.quit(ctrl("p"))
+                editor.quit(ctrl("t") + "q")
 
     def test_tab_recomputes_candidate_on_different_line(self):
         editor = self.edit("\n\\fr\n")
@@ -190,4 +190,4 @@ class CompletionTests(ProjectTest):
         for _ in range(50):
             editor.press(HOME, END)
         self.assertIn("2/200003", editor.status)
-        editor.quit(ctrl("p"))
+        editor.quit(ctrl("t") + "q")

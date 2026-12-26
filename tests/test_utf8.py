@@ -110,7 +110,7 @@ class Utf8Tests(ProjectTest):
         self.assertEqual(editor.lines[:2], [">ø界", "e\u0301🙂"])
         editor.press(UP, HOME, RIGHT, SHIFT_DOWN, ctrl("c"), END, ctrl("v"))
         self.assertEqual(editor.lines[:3], [">ø界", "e\u0301🙂ø界", "e\u0301"])
-        editor.quit(ctrl("p"))
+        editor.quit(ctrl("t") + "q")
 
     def test_danish_text_and_decomposed_comment_round_trip(self):
         body = "ÆØÅ æøå café" + r" {\ae} % " + "e\u0301 π € 漢 🙂"
@@ -129,7 +129,7 @@ class Utf8Tests(ProjectTest):
         editor = self.edit(article("Text % "), clipboard=text)
         editor.press(DOWN, DOWN, END, ctrl("v"), SHIFT_LEFT, ctrl("c"),
                      END, " ", ctrl("v"), ctrl("s"))
-        editor.quit(ctrl("p"))
+        editor.quit(ctrl("t") + "q")
         with ZipFile(self.cwd / "note.pdf") as archive:
             expected = article("Text % " + text + " 🇩🇰")
             self.assertEqual(archive.read("main.tex"), expected.encode())

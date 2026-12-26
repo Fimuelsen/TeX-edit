@@ -37,40 +37,126 @@ TeX-edit-make filename.pdf
 ```
 
 ### Commands
-- Ctrl-S = Save & Compile
-- Ctrl-Q = Quit
-- Ctrl-P = Force Quit
-- Ctrl-R = Move cursor to left
-- Ctrl-H = Delete the highlighted text or if none is highlighted deletes the previous character 
-- Ctrl-O = Open the saved PDF in the default viewer
-- Ctrl-E = Recompile the last saved source
-- Ctrl-L = View the saved compiler log
-- Ctrl-K = Create an SVG figure and open it in Inkscape. Escape cancels the prompt.
 
-- Ctrl-C = Copy the selection to the clipboard without adding a trailing newline.
-- Ctrl-V = Paste text literally, preserving tabs, line breaks (LF, CRLF or CR) and blank lines. Pasted tabs never trigger autocomplete.
-- Ctrl-X = Cut highlighted text after copying it successfully. If copying fails, the text stays selected. With no selection, the document and clipboard stay unchanged.
-- Shift-Rightarrow = Highlight text one character to the right
-- Shift-Leftarrow = Highlight text one character to the left
-- Shift-Uparrow = Highlight text until the character above the current one
-- Shift-Downarrow = Highlight text until the character below the current one
-- Ctrl-Shift-Rightarrow = Highlight text until next space on right or end of line
-- Ctrl-Shift-Leftarrow = Highlight text until next space on left or start of line
+Press **F1** or **Ctrl+T ?** to open the shortcut list. Use the arrow keys,
+Page Up/Down or Home/End to scroll, and Esc to return to the document.
+For a two-key shortcut such as **Ctrl+T S**, press Ctrl+T, release both
+keys, then press S. Either case works. Esc cancels the prefix.
 
-- Ctrl-Rightarrow = Move one character right, skip any spaces, then move to the end of the word.
-- Ctrl-Leftarrow = Move one character left, skip any spaces, then move to the start of the word.
-- Ctrl-Uparrow = Interchange current line with the line above
-- Ctrl-Downarrow = Interchange current line with the line below
+#### Documents
 
-- Page UP = Move cursor 1 page worth of lines up
-- Page DOWN = Move cursor 1 page worth of lines down
-- HOME = Move to start of line
-- END  = Move to end of line
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+S | Save and compile |
+| Ctrl+T S | Save As, carrying over embedded figures and switching to the new file on success |
+| Ctrl+O | Open the saved PDF in the default viewer |
+| Ctrl+E | Recompile the saved source |
+| Ctrl+L | View the saved compiler log |
+| Ctrl+T E | Export a standalone PDF from the saved source, e.g. `note(PDF-only).pdf` |
+| Ctrl+K | Create an SVG, insert its `\includesvg` command and open it in Inkscape |
+| Ctrl+Q | Quit. If there are unsaved changes, press Y to discard them. Any other key cancels |
+| Ctrl+T Q | **Quit immediately and discard unsaved changes without a prompt** |
 
-- TAB = Autocomplete if possible, else puts a tab. Per default a TAB takes up 1 whitespace.
+Save a new file before viewing, recompiling, reading the log or exporting.
+These commands leave later edits in the editor. Save As and export ask
+before overwriting an existing file.
 
-Save a new file with Ctrl-S before using Ctrl-O, Ctrl-E or Ctrl-L. These
-commands use the last saved document and leave any later edits in the editor.
+#### Editing and navigation
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+Z | Undo |
+| Ctrl+Y or Ctrl+Shift+Z | Redo |
+| Ctrl+A | Select all |
+| Esc or Ctrl+D | Clear the selection |
+| Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste |
+| Backspace or Ctrl+H / Delete | Delete the selection, or one character backward / forward |
+| Shift+Arrows | Extend the selection |
+| Ctrl+Left / Right | Move by word |
+| Ctrl+Shift+Left / Right | Select by word |
+| Ctrl+Up / Down | Swap the current line with its neighbour |
+| Home / End | Move to the start / end of the line |
+| Page Up / Down | Move by page |
+| Ctrl+G | Go to a line, counting from 1 |
+| Ctrl+T C / Ctrl+T U | Comment / uncomment lines |
+| Ctrl+/ | Toggle comments |
+| Tab | Indent selected lines, otherwise autocomplete or insert a tab |
+| Shift+Tab | Remove one leading tab or up to four spaces |
+
+**Terminal support.** Some terminals send the same code for Ctrl+Shift+Z and
+Ctrl+Z. Use Ctrl+Y for reliable redo. TeX-edit also accepts distinct redo
+keys from terminals supporting CSI-u or xterm modifyOtherKeys. If Ctrl+/
+is unavailable, use Ctrl+T C and Ctrl+T U.
+
+**History.** Continuous typing in a word forms one undo step. A paste, cut,
+completion, line swap, block edit, environment rename or replacement session
+also takes one step, including any mirrored edits. Undo and redo restore the
+cursor and selection. Saving marks the current history position as clean.
+Making a new edit after undo clears the redo branch. History lasts for this
+editing session. Undo leaves saved files, external figures and the clipboard
+alone.
+
+Copy preserves the exact selection. Cut only removes it after a successful
+copy. Paste inserts literal text, preserving tabs, blank lines and line breaks
+(LF, CRLF or CR). A pasted tab never triggers autocomplete.
+
+Line commands operate on the selected lines or the current line. A selection
+ending at column zero excludes that last line. Comment inserts `% ` after
+indentation. Uncomment removes one comment layer. Toggle removes a layer
+if all selected lines are commented, otherwise it adds one to every line.
+Tab indents with a literal tab, displayed as one space.
+
+#### Find and replace
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+F | Find as you type |
+| F3 / Shift+F3 | Next / previous match, wrapping at the ends |
+| Ctrl+R | Find and replace, or switch modes while searching |
+
+Search is literal and case-sensitive. Matches stay within one line and
+respect Unicode character boundaries. Use Up/Down to preview matches,
+Enter to select one or Esc to restore the previous cursor, selection and
+view. During input, undo and redo apply to the active search field.
+
+For replacement, enter the search text, press Enter, type the replacement
+and press Enter again. Tab switches fields. Leave the replacement empty to
+delete matches. Press Y to replace, N to skip, A to replace all remaining
+matches, or Esc to stop. Confirmed edits are kept until you undo them.
+
+#### LaTeX
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+B / Ctrl+U / Ctrl+T I | Wrap with `\textbf{}` / `\underline{}` / `\textit{}` |
+| Ctrl+T M / Ctrl+T D | Toggle inline `\(…\)` / display `\[…\]` math |
+| Ctrl+T B | Prompt for an environment, surround the selection and indent the body |
+| Ctrl+T J | Jump to the matching `\end` or back to `\begin` |
+| Ctrl+T R | Rename both ends of the innermost matching environment |
+| Ctrl+T L / Ctrl+T F / Ctrl+T A | Insert `\label{}` / `\ref{}` / `\cite{}` |
+
+With no selection, a wrapper places the cursor inside its empty argument.
+With a selection, the enclosed text stays selected. Repeat a math shortcut
+to remove its delimiters. Environment commands use the same LaTeX tokens
+as highlighting, so commented examples and literal text are ignored.
+
+#### Reserved shortcuts
+
+F1 also shows planned commands. Reserved keys leave the document unchanged.
+
+| Shortcut | Planned action |
+| --- | --- |
+| Ctrl+P / Ctrl+N / Ctrl+W | Command palette / new / close document |
+| Ctrl+T O / Ctrl+T X | Open document / export source |
+| Ctrl+Backspace / Ctrl+Delete | Delete previous / next word |
+| Ctrl+Home / Ctrl+End | Move to document start / end |
+| Shift+Home / Shift+End | Select to line start / end |
+| Ctrl+Shift+Home / Ctrl+Shift+End | Select to document start / end |
+| Ctrl+T W / Ctrl+T G | Spelling settings / language |
+| F7 / Shift+F7 | Spellcheck / change language |
+| F8 / Shift+F8 | Next / previous spelling error |
+| F2 / F4 / F5 / F6 | Rename symbol / diagnostics / build / viewer |
+| F9 / F10 / F11 / F12 | Outline / command menu / distraction-free editing / go to definition |
 
 ### Word navigation
 The first step matters when the cursor is one character from a word boundary.
@@ -111,7 +197,7 @@ A successful save preserves the source even if the PDF omits a character.
 ### Autocomplete
 
 Type a backslash and at least two letters. The message bar shows a suggestion
-when one is available. Tab checks the command at the current cursor and inserts
+when one is available. With no selection, Tab checks the command at the current cursor and inserts
 the remaining text. With no match it inserts a literal tab. For example, type
 `\xr` and press Tab to get `\xrightarrow{}` with the cursor inside the braces.
 If an argument already follows the prefix, Tab completes just the name.
@@ -191,8 +277,8 @@ If a name is invalid, the prompt explains the problem and keeps your entry
 editable. For example, if you entered `plot`, append `.svg` and press Enter
 again. Escape cancels without changing the document.
 
-Ctrl-S and `TeX-edit-compile` share the same compilation script. Update
-the editor and its tools together. For an existing installation, run
+Save As and PDF export rely on the updated `TeX-edit-compile` and
+`TeX-edit-extractPDF` helpers. Update the editor and its tools together. For an existing installation, run
 the following from the repository root.
 
 ```sh
@@ -222,7 +308,7 @@ individual groups of regression tests, use
 
 ```sh
 python3 -B -m unittest -v tests.test_editor tests.test_utf8
-python3 -B -m unittest -v tests.test_completion
+python3 -B -m unittest -v tests.test_completion tests.test_shortcuts
 python3 -B -m unittest -v tests.test_documents
 python3 -B -m unittest -v tests.test_known_bugs
 ```
