@@ -109,22 +109,62 @@ to inspect the saved log. For a mathematical pi, write `\pi` in math mode.
 A successful save preserves the source even if the PDF omits a character.
 
 ### Autocomplete
-Some LaTeX commands can be rather long. Autocomplete allows TAB to be used to autocomplete a LaTeX command. 
-For example, when I type \xr and press TAB, the command will be expanded to \xrightarrow{} placing the cursor 
-between the two curly brackets. 
-![alt text](example1.svg)
 
-Typing \be and pressing TAB will create both \begin{} and \end{} while positioning the cursor between the curly bracket. 
-Moreover when filling out a "\begin{}" the TeX-editor will automatically fill out the "\end{}"-portion aswell. 
+Type a backslash and at least two letters. The message bar shows a suggestion
+when one is available. Tab checks the command at the current cursor and inserts
+the remaining text. With no match it inserts a literal tab. For example, type
+`\xr` and press Tab to get `\xrightarrow{}` with the cursor inside the braces.
+If an argument already follows the prefix, Tab completes just the name.
 
-![alt text](example2.svg)
+![Arrow completion](example1.svg)
 
-### Highlighting
-Highlighting will automatically detect and highlight any typos or incorrectly typed LaTeX commands. 
-Text in mathmode is always colored green, so if you forget a "$"-sign somwhere, it will be very obvious!
+Type `\be` and press Tab to insert a matching `\begin{}` and `\end{}`.
+Typing or deleting characters inside the opening name updates its closing
+name, including when environments with the same name are nested. The editor
+checks the pair before editing and leaves the closing name alone when it
+encounters mismatched or incomplete boundaries. It expects literal names
+with braces on the same line as the command. Matching and completion skip
+comments, inline `\verb` text and `verbatim` or `verbatim*` contents.
 
-### Debug
-TeX-editor can help you debug by automatically highlighting the relevant part of the compile error message.
+![Environment completion](example2.svg)
+
+### Custom commands
+
+TeX-edit indexes common declarations in `main.tex` as you edit. For example,
+after adding `\newcommand{\myvector}[1]{\mathbf{#1}}`, typing `\myv` and pressing
+Tab completes the name `\myvector`. This also works for `\renewcommand`,
+`\providecommand`, `\DeclareMathOperator`, `\def` and `\NewDocumentCommand`.
+The index covers the whole document. It does not evaluate macro expansions,
+scope, conditional branches, or imported files.
+
+For personal snippets, create `~/.config/TeX-edit/commands` (or
+`$XDG_CONFIG_HOME/TeX-edit/commands` if set) before launching the editor.
+Use one command per line, with an optional leading backslash. For example,
+
+```text
+# Complete the name only
+myvector
+# Insert two arguments and place the cursor inside the first
+myfraction{|}{}
+```
+
+Names use ASCII letters. The optional suffix accepts printable ASCII and
+one `|` cursor marker. Tab checks personal snippets first, then document definitions,
+then built-in templates.
+These settings stay on your machine and do not define macros for LaTeX.
+
+### Highlighting and diagnostics
+
+Recognized commands, including `\emph`, `\includegraphics` and `\includesvg`,
+appear in cyan outside math. Math is green and comments are dimmed. Commands
+missing from the index use the ordinary text color. A recognized package
+command may still need a `\usepackage` declaration.
+
+When pdfLaTeX reports an undefined control sequence, TeX-edit marks the command
+red if the log context matches the source line through that command. Truncated
+or indirect diagnostics may appear only in the log. Ctrl-L opens the saved
+log. Editing clears the marks, and Ctrl-S refreshes them. Ctrl-E compiles the
+saved file, so it only updates marks when there are no unsaved changes.
 
 ## Saving embedded figures
 
@@ -169,25 +209,14 @@ sudo apt-get install --no-install-recommends \
 make test
 ```
 
-GitHub Actions runs the same command on pushes and pull requests. To run just
-the terminal tests or just the document tests, use
+GitHub Actions runs the same command on pushes and pull requests. To run
+individual groups of regression tests, use
 
 ```sh
 python3 -B -m unittest -v tests.test_editor tests.test_utf8
+python3 -B -m unittest -v tests.test_completion
 python3 -B -m unittest -v tests.test_documents
-```
-
-### Reproducing open bugs
-
-`make test` also runs `tests/test_known_bugs.py`. Each test checks the intended
-behaviour and includes the bug report ID in its name. The `@known_bug` marker
-reports an open issue as an expected failure. An unexpected success fails the
-suite so you can remove the marker and keep the test when you fix the bug.
-
-To see all failures and tracebacks for these cases, run
-
-```sh
-TEX_EDIT_STRICT=1 python3 -B -m unittest -v tests.test_known_bugs
+python3 -B -m unittest -v tests.test_known_bugs
 ```
 
 ### Test environment
@@ -217,9 +246,9 @@ sudo bash setup.sh
 ```
 
 ### Make Dependencies 
-Install the utf8proc development headers before running setup.
+Install a C++17 compiler and the utf8proc development headers before running setup.
 ``` 
-sudo apt install libutf8proc-dev
+sudo apt install g++ libutf8proc-dev
 ```
 
 ### Runtime Dependencies

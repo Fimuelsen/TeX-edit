@@ -1,6 +1,5 @@
-CC = gcc
-TeX-edit: TeX-editor.cpp utf8.h
-	$(CC) TeX-editor.cpp -o TeX-edit -Wall -Wextra -pedantic -lutf8proc
+TeX-edit: TeX-editor.cpp utf8.h tex_tokens.h tex_commands.h tex_environments.h autocomplete.h
+	$(CXX) $(CXXFLAGS) -std=c++17 -Wall -Wextra -pedantic TeX-editor.cpp -o $@ -lutf8proc
 
 .PHONY: test
 test:

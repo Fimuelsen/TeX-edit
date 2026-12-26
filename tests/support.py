@@ -47,7 +47,8 @@ class ProjectTest(unittest.TestCase):
         build = tempfile.TemporaryDirectory()
         cls.addClassCleanup(build.cleanup)
         cls.bin = Path(build.name).resolve()
-        for name in ("Makefile", "utf8.h"):
+        for name in ("Makefile", "utf8.h", "tex_tokens.h", "tex_commands.h",
+                     "tex_environments.h", "autocomplete.h"):
             shutil.copyfile(ROOT / name, cls.bin / name)
         stage(ROOT / "TeX-editor.cpp", cls.bin / "TeX-editor.cpp")
         subprocess.run(["make", "-s", "TeX-edit"], cwd=cls.bin, check=True)
@@ -81,6 +82,7 @@ exec "$REAL_PDFLATEX" -no-shell-escape -interaction=nonstopmode "$@" </dev/null'
         shutil.copyfile(ROOT / "tools/template.pdf", self.template)
         self.env = dict(
             os.environ, HOME=str(self.cwd), XDG_CACHE_HOME=str(self.cwd),
+            XDG_CONFIG_HOME=str(self.cwd / ".config"),
             TMPDIR=str(self.cwd), PYTHONDONTWRITEBYTECODE="1",
             REAL_PDFLATEX=shutil.which("pdflatex") or "",
             PATH=str(self.bin) + os.pathsep + os.environ["PATH"],

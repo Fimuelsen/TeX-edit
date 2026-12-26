@@ -222,11 +222,11 @@ class EditorTests(ProjectTest):
         editor.press("ÆØÅæøå")
         self.assertEqual(editor.lines[0], "ÆØÅæøå")
 
-    def test_highlighting_distinguishes_math_commands_arguments_and_typos(self):
+    def test_highlighting_distinguishes_math_commands_arguments_and_unknowns(self):
         editor = self.edit(r"plain $x+1$ done \textbf{yes} \typo" + "\n")
         self.assertIn("\x1b[32m$x+1$\x1b[39m done", editor.raw[0])
         self.assertIn("\x1b[36m\\textbf\x1b[35m{\x1b[33myes", editor.raw[0])
-        self.assertIn("\x1b[31m\\typo", editor.raw[0])
+        self.assertIn("\x1b[39m \\typo", editor.raw[0])
 
     def test_multiline_math_colours_propagate_and_stop(self):
         editor = self.edit("$$\nx+y\n$$\nplain\n\\begin{align*}\ny=z\n\\end{align*}\nend\n")

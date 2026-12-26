@@ -23,8 +23,11 @@
 #include <time.h>
 #include <unistd.h>
 #include <signal.h>
+#include <set>
 
 #include "utf8.h"
+#include "autocomplete.h"
+#include "tex_environments.h"
 
 /*** defines ***/
 
@@ -66,10 +69,19 @@ enum editorHighlight {
   HL_COMMAND  = 3,
   HL_BRACKET  = 4,
   HL_ARGUMENT = 5,
-  HL_ALIGN    = 6
+  HL_COMMENT  = 6
 };
 
 /*** data ***/
+
+struct SyntaxState {
+  tex::LexState lex;
+  int math;  // 0 outside math, 1 for $, 2 for $$
+  bool align;
+  bool operator==(const SyntaxState &other) const {
+    return lex == other.lex && math == other.math && align == other.align;
+  }
+};
 
 // Each row owns the source bytes for one line, excluding its line ending.
 // editorUpdateRow() expands tabs into render and assigns a syntax category
@@ -77,21 +89,19 @@ enum editorHighlight {
 typedef struct erow {
   int idx;
   int size;   // Source length in bytes.
-  int rsize;  // Render length in bytes, independent of display width.
   char *chars;
   char *render;
   unsigned char *hl;
-  int hl_multiline_math;  // Open math modes inherited by the next row.
-} erow;
+  SyntaxState state;
+  bool analysed;
+  tex::Tokens *cached;
 
-struct snipp {
-  char ** search_words;
-  char ** output_words;
-  int canAutoComplete;
-  int idword;  // Index of the first matching command in both tables.
-  int idchr;   // Number of command bytes already typed after the backslash.
-  int number_of_words;
-};
+  std::string_view text() const { return {render, (size_t)size}; }
+  const tex::Tokens &tokens() const {
+    static const tex::Tokens empty;
+    return cached ? *cached : empty;
+  }
+} erow;
 
 struct editorConfig {
   // Positions are zero-based. cy == numrows is the empty line past EOF.
@@ -170,9 +180,18 @@ void enableRawMode() {
  }
 }
 
+// Resize may interrupt a row edit or command lookup. Redraw only from
+// the input loop, when all token caches and indices are consistent.
+static volatile sig_atomic_t resized;
+static void resizeEditor();
+
 static unsigned char readByte() {
   unsigned char byte;
   while (true) {
+    if (resized) {
+      resized = 0;
+      resizeEditor();
+    }
     ssize_t n = read(STDIN_FILENO, &byte, 1);
     if (n == 1) break;
     if (n < 0 && errno != EAGAIN && errno != EINTR) die("read");
@@ -311,355 +330,114 @@ static bool highlightMark(int row, int byte) {
   return selection(start, end) && !before(here, start) && before(here, end);
 }
 
-/*** snippets and auto-complete ***/
+/*** document analysis ***/
 
-// Add each name and expansion at the same index and update number_of_words.
-// Order matters because detectSnippet takes the first prefix match.
-// Each output is a sequence of keystrokes. For example, "frac{}{}\x12\x12\x12"
-// types both arguments and moves left three times (Ctrl-R) into the numerator.
+static tex::Commands commands;
+static std::set<std::pair<int, int>> undefinedCommands;
 
-char * key_commands_search_words[] = {(char*)"Delta", (char*)"Gamma", (char*)"Lambda", (char*)"Omega", (char*)"Phi", (char*)"Pi", (char*)"Psi", (char*)"Sigma", (char*)"Theta", (char*)"Upsilon", (char*)"Xi", (char*)"alpha", (char*)"bar", (char*)"begin", (char*)"beta", (char*)"bigbreak", (char*)"bigcap", (char*)"bigcup", (char*)"bigsqcup", (char*)"cap", (char*)"cdot", (char*)"chi", (char*)"cos", (char*)"cup", (char*)"ddot", (char*)"delta", (char*)"dot", (char*)"emptyset", (char*)"end", (char*)"eta", (char*)"exists", (char*)"forall", (char*)"frac", (char*)"gamma", (char*)"geq", (char*)"hat", (char*)"iiiint", (char*)"iiint", (char*)"iint", (char*)"infty", (char*)"int", (char*)"iota", (char*)"kappa", (char*)"lambda", (char*)"land", (char*)"langle", (char*)"left", (char*)"leq", (char*)"lim", (char*)"limits", (char*)"lor", (char*)"mathbb", (char*)"mathcal", (char*)"mathnormal", (char*)"mathrm", (char*)"mp", (char*)"mu", (char*)"noindent", (char*)"not", (char*)"nu", (char*)"omega", (char*)"overline", (char*)"phi", (char*)"pi", (char*)"pm", (char*)"prod", (char*)"psi", (char*)"quad", (char*)"rangle", (char*)"rho", (char*)"right", (char*)"setminus", (char*)"sigma", (char*)"sin", (char*)"sqcup", (char*)"subseteq", (char*)"subsetneq", (char*)"sum", (char*)"supseteq", (char*)"supsetneq", (char*)"tau", (char*)"text", (char*)"textbf", (char*)"textit", (char*)"theta", (char*)"tilde", (char*)"times", (char*)"upsilon", (char*)"varepsilon", (char*)"varphi", (char*)"vec", (char*)"xi", (char*)"zeta", (char*)"in", (char*)"to", (char*)"iff", (char*)"ldots", (char*)"section", (char*)"documentclass", (char*)"usepackage", (char*)"newtheorem", (char*)"pagestyle", (char*)"fancyhf", (char*)"rhead", (char*)"lhead", (char*)"rfoot", (char*)"today", (char*)"thepage", (char*)"theoremstyle", (char*)"unlhd", (char*)"cong", (char*)"circ", (char*)"mapsto", (char*)"vline", (char*)"item", (char*)"sup", (char*)"inf", (char*)"widehat", (char*)"widetilde", (char*)",", (char*)"xrightarrow", (char*)"oplus", (char*)"otimes", (char*)"bigoplus", (char*)"bigotimes", (char*)"bigwedge", (char*)"arrow", (char*)"sim", (char*)"simeq", (char*)"choose", (char*)"title", (char*)"author", (char*)"maketitle", (char*)"geometry",  (char*)"bibitem",  (char*)"cdots",  (char*)"dots",  (char*)"bullet",  (char*)"subsection",  (char*)"wedge",  (char*)"partial",  (char*)"mathfrak",  (char*)"nabla", (char*)"label", (char*)"ref", (char*)"cite", (char*)"sqrt", (char*)"newenvironment", (char*)"renewcommand", (char*)"innerexercise", (char*)"theinnerexercise", (char*)"endinnerexercise", (char*)"log", (char*)"equiv", NULL };
-
-char * key_commands_output_words[] = {(char*)"Delta", (char*)"Gamma", (char*)"Lambda", (char*)"Omega", (char*)"Phi", (char*)"Pi", (char*)"Psi", (char*)"Sigma", (char*)"Theta", (char*)"Upsilon", (char*)"Xi", (char*)"alpha", (char*)"bar{}\x12", (char*)"begin{}\r \r\\end{}\x12\x12\x12\x12\x12\x12\x12\x12\x12\x12", (char*)"beta", (char*)"bigbreak", (char*)"bigcap", (char*)"bigcup", (char*)"bigsqcup", (char*)"cap", (char*)"cdot", (char*)"chi", (char*)"cos", (char*)"cup", (char*)"ddot", (char*)"delta", (char*)"dot", (char*)"emptyset", (char*)"end{}\x12", (char*)"eta", (char*)"exists", (char*)"forall", (char*)"frac{}{}\x12\x12\x12", (char*)"gamma", (char*)"geq", (char*)"hat{}\x12", (char*)"iiiint", (char*)"iiint", (char*)"iint", (char*)"infty", (char*)"int", (char*)"iota", (char*)"kappa", (char*)"lambda", (char*)"land", (char*)"langle", (char*)"left", (char*)"leq", (char*)"lim", (char*)"limits", (char*)"lor", (char*)"mathbb{}\x12", (char*)"mathcal{}\x12", (char*)"mathnormal{}\x12", (char*)"mathrm{}\x12", (char*)"mp", (char*)"mu", (char*)"noindent", (char*)"not", (char*)"nu", (char*)"omega", (char*)"overline{}\x12", (char*)"phi", (char*)"pi", (char*)"pm", (char*)"prod", (char*)"psi", (char*)"quad", (char*)"rangle", (char*)"rho", (char*)"right", (char*)"setminus", (char*)"sigma", (char*)"sin", (char*)"sqcup", (char*)"subseteq", (char*)"subsetneq", (char*)"sum", (char*)"supseteq", (char*)"supsetneq", (char*)"tau", (char*)"text{}\x12", (char*)"textbf{}\x12", (char*)"textit{}\x12", (char*)"theta", (char*)"tilde{}", (char*)"times", (char*)"upsilon", (char*)"varepsilon", (char*)"varphi", (char*)"vec{}\x12", (char*)"xi", (char*)"zeta",(char*)"in", (char*)"to", (char*)"iff", (char*)"ldots", (char*)"section",  (char*)"documentclass{}", (char*)"usepackage{}", (char*)"newtheorem{}", (char*)"pagestyle{}", (char*)"fancyhf{}", (char*)"rhead{}", (char*)"lhead{}", (char*)"rfoot{}", (char*)"today", (char*)"thepage", (char*)"theoremstyle{}", (char*)"unlhd",  (char*)"cong", (char*)"circ", (char*)"mapsto", (char*)"vline", (char*)"item", (char*)"sup", (char*)"inf", (char*)"widehat{}", (char*)"widetilde{}", (char*)",", (char*)"xrightarrow{}\x12", (char*)"oplus", (char*)"otimes", (char*)"bigoplus", (char*)"bigotimes", (char*)"bigwedge", (char*)"arrow{}{}\x12\x12\x12", (char*)"sim", (char*)"simeq", (char*)"choose", (char*)"title{}\x12", (char*)"author{}\x12", (char*)"maketitle", (char*)"geometry",  (char*)"bibitem{}\x12",  (char*)"cdots",  (char*)"dots", (char*)"bullet",  (char*)"subsection{}\x12",  (char*)"wedge",  (char*)"partial", (char*)"mathfrak{}\x12",  (char*)"nabla", (char*)"label{}\x12", (char*)"ref{}\x12", (char*)"cite{}\x12", (char*)"sqrt{}\x12", (char*)"newenvironment{}\x12", (char*)"renewcommand", (char*)"innerexercise", (char*)"theinnerexercise{}\x12", (char*)"endinnerexercise", (char*)"log", (char*)"equiv", NULL };
-
-
-
-struct snipp key_commands = {
-  key_commands_search_words,
-  key_commands_output_words,
-  0,
-  0,
-  0,
-  154, //number of commands.
-};
-
-int is_separator(int c) {
-  return isspace((unsigned char)c) || c == '\0' || strchr(",.()+-/=~%<>[];", c) != NULL;
+static void markEdited() {
+  E.dirty = 1;
+  undefinedCommands.clear();
+  E.statusmsg[0] = '\0';
 }
 
-int is_end_of_word(int c){
-  return isspace((unsigned char)c) || c == '\0' || strchr("\\_.,()+-/*=^|~%<>[]:;!$&{}/?", c) != NULL;
-}
-
-// Work from a copy of the match. Each simulated keystroke can run
-// detectSnippet again and change the global match while we expand it.
-void autoComplete(snipp snippet){
-  for (size_t i = snippet.idchr; i < strlen(snippet.output_words[snippet.idword]); i++) {
-    editorProcessKeypress(snippet.output_words[snippet.idword][i]);
-  }
-  key_commands.canAutoComplete = 0;
-  E.statusmsg_time = time(NULL) - 5;
-}
-
-void detectSnippet() {
-  key_commands.canAutoComplete = 0;
-  // Expire the previous suggestion immediately using the message bar timeout.
-  E.statusmsg_time = time(NULL) - 5;
-  if (E.cx == 0 || E.cy >= E.numrows) return;
-  erow *row = &E.row[E.cy];
-  int i = E.cx;
-
-  int len_of_word = 0;
-
-  while (i > 0) {
-    i -= 1;
-    if (is_end_of_word(row->render[i])) {
-      break;
-    } else {
-      len_of_word++;
-    }
-  }
-
-  // Offer completion at a word boundary after a backslash and at least
-  // two command characters. The backslash is already in the document.
-  if (row->render[i] == '\\' && len_of_word > 1 && (is_end_of_word(row->render[E.cx]) || E.cx == row->size)) {
-    int found_word = 0;
-    int j = 0;
-    while(found_word == 0 && j < key_commands.number_of_words) {
-      found_word = 1;
-      for (int k = 1; k < len_of_word+1; k++) {
-        if (row->render[k+i] != key_commands.search_words[j][k-1]) {
-          found_word = 0;
-          break;
-        }
-      }
-      j++;
-    }
-    if (found_word) {
-      editorSetStatusMessage("Press tab to autocomplete: %s ",key_commands.output_words[j-1]);
-      key_commands.canAutoComplete = 1;
-      key_commands.idword = j-1;
-      key_commands.idchr = len_of_word;
-    }
-  }
-}
-
-/*** syntax highlighting ***/
-
-// Walk backwards so the length of a possible command is known when we
-// reach its backslash. Unknown command names override the syntax colour.
-void spellRowCheck(erow* row) {
-  int i = row->size;
-
-  int len_of_word = 1;
-  while (i > 0) {
-    i -= 1;
-    if (is_end_of_word(row->render[i]) || i == 0) {
-      if (row->render[i] == '\\') {
-        if (row->render[i+1] == '{' || row->render[i+1] == '}' ||
-        (row->render[i+1] == '\\' && !(row->render[i+1] == '\\' && (i > 0 && row->render[i-1] == '\\'))) ||
-        (i > 0 && row->render[i-1] == '\\' && !(row->render[i+1] == '\\' && (i > 0 && row->render[i-1] == '\\'))) ) {
-      } else {
-          int found_word = 0;
-          int j = 0;
-          while(found_word == 0 && j < key_commands.number_of_words) {
-            found_word = 1;
-            int k = 1;
-            while (!is_end_of_word(row->render[i+k]) && i+k < row->size) {
-              if (row->render[k+i] != key_commands.search_words[j][k-1]) {
-                found_word = 0;
-                break;
-              }
-              k++;
-            }
-            // A prefix like \xr is valid while the cursor is still at its
-            // end. Once the cursor moves away, require a complete name.
-            if (key_commands.search_words[j][k-1] != '\0' && (i+k != E.cx || row != &E.row[E.cy])) {
-              found_word = 0;
-            }
-            j++;
-          }
-          if (!found_word) {
-            for (int k = 0; k < len_of_word; k++) {
-              row->hl[i + k] = HL_ERROR;
-            }
-          }
-        }
-      }
-      len_of_word = 1;
-    } else {
-      len_of_word++;
-    }
-  }
-}
-
-void spellCheck() {
-  for (int i = 0; i < E.numrows; i++) {
-    spellRowCheck(&E.row[i]);
-  }
-}
-
-int is_end_of_command(int c) {
-  return isspace((unsigned char)c) || c == '\0' || strchr("_{}()[]%", c) != NULL;
-}
-
-int is_bracket(int c) {
-    return strchr("[]{}&", c) != NULL;
+// Rows are moved using realloc and memmove. Only rows with tokens own
+// a separate vector. Remove old definitions while render still contains
+// the previous spellings, even if the source bytes have already changed.
+static void forgetTokens(erow *row) {
+  if (!row->cached) return;
+  for (const auto &token : *row->cached)
+    if (token.kind == tex::Kind::Definition)
+      commands.remove(token.name({row->render, (size_t)token.end}));
+  delete row->cached;
+  row->cached = nullptr;
 }
 
 static void highlightRow(erow *row) {
-  row->hl = (unsigned char*)realloc(row->hl, row->rsize);
-  if (row->rsize) memset(row->hl, HL_NORMAL, row->rsize);
+  using tex::Kind;
+  SyntaxState state = row->idx ? E.row[row->idx - 1].state : SyntaxState{};
+  forgetTokens(row);
+  tex::Tokens tokens;
+  auto text = row->text();
+  state.lex = tex::tokenize(text, state.lex, tokens);
+  if (!tokens.empty()) row->cached = new tex::Tokens(std::move(tokens));
 
-  int in_mathmode = 0;
-  int in_displaymode = 0;
-  int in_command = 0;
-  int in_curly_bracket = 0;
-  int in_align = 0;
-  int in_align_star = 0;
-  // The previous row stores the product of the primes for its open modes.
-  // Each divides the product exactly when its mode continues on this row.
-  // 2 = align, 3 = align*, 5 = inline math ($), 7 = display math ($$).
-  if (row->idx > 0) {
-    if (E.row[row->idx - 1].hl_multiline_math % 2 == 0) {
-      in_align = 1;
-    }
-    if (E.row[row->idx - 1].hl_multiline_math % 3 == 0) {
-      in_align_star = 1;
-    }
-    if (E.row[row->idx - 1].hl_multiline_math % 5 == 0) {
-      in_mathmode = 1;
-    }
-    if (E.row[row->idx - 1].hl_multiline_math % 7 == 0) {
-      in_displaymode = 1;
-    }
-  }
-
-  int i = 0;
-  while (i < row->rsize) {
-    char c = row->render[i];
-
-    if (in_command) {
-      if (is_end_of_command(c)) {
-        in_command = 0;
-      } else {
-        row->hl[i] = HL_COMMAND;
+  row->hl = (unsigned char*)realloc(row->hl, row->size);
+  if (row->size && !row->hl) die("realloc");
+  auto token = row->tokens().begin();
+  int depth = 0, alignStart = -1;
+  for (int i = 0; i < row->size;) {
+    if (token != row->tokens().end() && i == token->start) {
+      auto &t = *token++;
+      int style = HL_COMMAND;
+      if (t.kind == Kind::Comment) style = HL_COMMENT;
+      else if (t.kind == Kind::Literal) style = HL_NORMAL;
+      else {
+        if (t.kind == Kind::Definition) commands.add(t.name(text));
+        if (t.kind == Kind::Begin || t.kind == Kind::End) {
+          auto name = t.environment(text);
+          if (name == "align" || name == "align*") {
+            if (t.kind == Kind::Begin) alignStart = t.argEnd;
+            else state.align = false;
+          }
+        }
+        if (state.math || state.align) style = HL_MATH;
       }
-    } else if (!in_mathmode && c=='\\') {
-      row->hl[i] = HL_COMMAND;
-      in_command = 1;
+      memset(row->hl + i, style, t.end - i);
+      i = t.end;
       continue;
     }
 
-    if (in_curly_bracket) {
-      if (c == (char)'}') {
-        in_curly_bracket -= 1;
+    char c = text[i];
+    if (c == '$') {
+      // Escaped dollars have already been consumed as control symbols.
+      int width = i + 1 < row->size && text[i + 1] == '$' && state.math != 1 ? 2 : 1;
+      if (state.math == 2 && width == 1) {
+        row->hl[i++] = HL_ERROR;
       } else {
-        row->hl[i] = HL_ARGUMENT;
+        state.math = state.math ? 0 : width;
+        memset(row->hl + i, HL_MATH, width);
+        i += width;
       }
-    } else if (!in_mathmode && c == (char)'{') {
-      in_curly_bracket += 1;
+      continue;
     }
-
-    if (in_align) {
-      if ( i+10 < row->rsize ) {
-        if (row->render[i] == '\\' && row->render[i+1] == 'e' && row->render[i+2] == 'n' &&
-            row->render[i+3] == 'd' && row->render[i+4] == '{' && row->render[i+5] == 'a' &&
-            row->render[i+6] == 'l' && row->render[i+7] == 'i' && row->render[i+8] == 'g' &&
-            row->render[i+9] == 'n' && row->render[i+10] == '}') {
-          in_align = 0;
-          row->hl[i] = HL_COMMAND;
-          row->hl[i+1] = HL_COMMAND;
-          row->hl[i+2] = HL_COMMAND;
-          row->hl[i+3] = HL_COMMAND;
-          row->hl[i+4] = HL_BRACKET;
-          row->hl[i+5] = HL_ARGUMENT;
-          row->hl[i+6] = HL_ARGUMENT;
-          row->hl[i+7] = HL_ARGUMENT;
-          row->hl[i+8] = HL_ARGUMENT;
-          row->hl[i+9] = HL_ARGUMENT;
-          row->hl[i+10] = HL_BRACKET;
-          i += 10;
-          continue;
-        } else {
-          row->hl[i] = HL_ALIGN;
-        }
-      } else {
-        /* Color the rest of the row*/
-        row->hl[i] = HL_ALIGN;
-      }
-    } else {
-      if (c == (char)'}' && i >= 12) {
-        if (row->render[i-1] == 'n' && row->render[i-2] == 'g' && row->render[i-3] == 'i' &&
-            row->render[i-4] == 'l' && row->render[i-5] == 'a' && row->render[i-6] == '{' &&
-            row->render[i-7] == 'n' && row->render[i-8] == 'i' && row->render[i-9] == 'g' &&
-            row->render[i-10] == 'e' && row->render[i-11] == 'b' && row->render[i-12] == (char)'\\') {
-          in_align = 1;
-        }
-      }
-    }
-
-    if (in_align_star) {
-      if ( i+11 < row->rsize ) {
-        if (row->render[i] == '\\' && row->render[i+1] == 'e' && row->render[i+2] == 'n' &&
-            row->render[i+3] == 'd' && row->render[i+4] == '{' && row->render[i+5] == 'a' &&
-            row->render[i+6] == 'l' && row->render[i+7] == 'i' && row->render[i+8] == 'g' &&
-            row->render[i+9] == 'n' && row->render[i+10] == '*' && row->render[i+11] == '}') {
-          in_align_star = 0;
-          row->hl[i] = HL_COMMAND;
-          row->hl[i+1] = HL_COMMAND;
-          row->hl[i+2] = HL_COMMAND;
-          row->hl[i+3] = HL_COMMAND;
-          row->hl[i+4] = HL_BRACKET;
-          row->hl[i+5] = HL_ARGUMENT;
-          row->hl[i+6] = HL_ARGUMENT;
-          row->hl[i+7] = HL_ARGUMENT;
-          row->hl[i+8] = HL_ARGUMENT;
-          row->hl[i+9] = HL_ARGUMENT;
-          row->hl[i+10] = HL_ARGUMENT;
-          row->hl[i+11] = HL_BRACKET;
-          i += 11;
-          continue;
-        } else {
-          row->hl[i] = HL_ALIGN;
-        }
-      } else {
-        /* Color the rest of the row*/
-        row->hl[i] = HL_ALIGN;
-      }
-    } else {
-      if (c == (char)'}' && i >= 13) {
-        if (row->render[i-1] == '*' && row->render[i-2] == 'n' && row->render[i-3] == 'g' && row->render[i-4] == 'i' &&
-            row->render[i-5] == 'l' && row->render[i-6] == 'a' && row->render[i-7] == '{' &&
-            row->render[i-8] == 'n' && row->render[i-9] == 'i' && row->render[i-10] == 'g' &&
-            row->render[i-11] == 'e' && row->render[i-12] == 'b' && row->render[i-13] == (char)'\\') {
-          in_align_star = 1;
-        }
-      }
-    }
-
-    // Recognise $$ before testing for a single $. Inside display math
-    // a lone unescaped dollar is highlighted as an error.
-    if (in_displaymode) {
-      row->hl[i] = HL_MATH;
-      if (c == '\\' && i + 1 < row->rsize) {
-        row->hl[i + 1] = HL_MATH;
-        i++;
-      } else if (c == (char)'$' && (i + 1 < row->rsize && row->render[i+1] == (char)'$')) {
-        row->hl[i + 1] = HL_MATH;
-        i++;
-        in_displaymode = 0;
-      } else if (c == (char)'$' && (i + 1 == row->rsize || row->render[i+1] != (char)'$')) {
-        row->hl[i] = HL_ERROR;
-      }
-    } else {
-      if (c==(char)'$' && (i + 1 < row->rsize && row->render[i+1] == (char)'$')) {
-        if (i == 0 || row->render[i-1] != (char)'\\') {
-          row->hl[i] = HL_MATH;
-          row->hl[i+1] = HL_MATH;
-          i++;
-          in_displaymode = 1;
-        }
-      }
-    }
-
-    if (in_mathmode) {
-      row->hl[i] = HL_MATH;
-      if (c == '\\' && i + 1 < row->rsize) {
-        row->hl[i + 1] = HL_MATH;
-        i += 1;
-      } else if (c == (char)'$') {
-        in_mathmode = 0;
-      }
-    } else if (!in_displaymode){
-      if (c==(char)'$' && (i == row->rsize || row->render[i+1] != (char)'$')) {
-        if (i == 0 || (row->render[i-1] != (char)'\\' && row->render[i-1] != (char)'$')) {
-          row->hl[i] = HL_MATH;
-          in_mathmode = 1;
-        }
-      }
-    }
-
-    if (is_bracket(c)) {
-      row->hl[i] = HL_BRACKET;
-    }
-
-    i++;
+    int style = state.math || state.align ? HL_MATH : depth ? HL_ARGUMENT : HL_NORMAL;
+    if (c == '{') ++depth;
+    if (c == '}' && depth) --depth;
+    if (strchr("[]{}&", c)) style = HL_BRACKET;
+    if (i == alignStart) state.align = true;
+    row->hl[i++] = style;
   }
-
-  // Each inactive mode contributes 1 to the state carried to the next row.
-  row->hl_multiline_math = (6 * in_displaymode + 1)* (4 * in_mathmode + 1)
-                            * (1 * in_align + 1) * (2 * in_align_star + 1);
+  row->state = state;
+  row->analysed = true;
 }
 
-// A delimiter can change every following line. Walk forward without
-// growing the call stack. Once the outgoing state is unchanged, the next
-// row has the same input as before and its highlighting is still valid.
-// Always process the entire edited range. Return the first untouched row
-// so callers can restore command spelling colours only where needed.
-static int editorUpdateSyntax(int start, int lastEdited = -1) {
+// Reanalyse all edited rows, then stop as soon as the unchanged suffix
+// inherits the same lexical and math state as before.
+static void editorUpdateSyntax(int start, int lastEdited = -1) {
   for (int i = start; i < E.numrows; ++i) {
     erow *row = &E.row[i];
-    int previous = row->hl_multiline_math;
+    auto previous = row->state;
+    bool hadState = row->analysed;
     highlightRow(row);
-    if (i >= lastEdited && row->hl_multiline_math == previous) return i + 1;
+    if (i >= lastEdited && hadState && row->state == previous) break;
   }
-  return E.numrows;
+}
+
+// Resolve names only as they become visible. New definitions affect
+// distant uses immediately without invalidating the cached math colours.
+static int commandStyle(const erow &row, const tex::Token &token) {
+  int style = row.hl[token.start];
+  if (token.kind == tex::Kind::Symbol || token.kind == tex::Kind::Literal ||
+      token.kind == tex::Kind::Comment) return style;
+  if (undefinedCommands.count({row.idx, token.start})) return HL_ERROR;
+  if (style == HL_MATH) return style;
+  return commands.known(token.name(row.text())) ? HL_COMMAND : HL_NORMAL;
 }
 
 int editorSyntaxToColor(int hl) {
   switch (hl) {
-    case HL_ALIGN:
+    case HL_COMMENT: return 90;
     case HL_MATH: return 32;
     case HL_BRACKET: return 35;
     case HL_COMMAND: return 36;
@@ -692,13 +470,13 @@ static void snapCursor() {
 static void renderRow(erow *row) {
   // A tab renders as one space. Byte offsets therefore match in both
   // buffers, even when a glyph occupies multiple bytes or terminal cells.
+  forgetTokens(row);
   free(row->render);
   row->render = (char*)malloc(row->size + 1);
   if (!row->render) die("malloc");
   memcpy(row->render, row->chars, row->size + 1);
   for (int j = 0; j < row->size; ++j)
     if (row->render[j] == '\t') row->render[j] = ' ';
-  row->rsize = row->size;
 }
 
 void editorUpdateRow(erow *row) {
@@ -739,10 +517,11 @@ void editorInsertRow(int at, char *s, size_t len) {
   erow *row = newRow(at, len);
   memcpy(row->chars, s, len);
   editorUpdateRow(row);
-  E.dirty++;
+  markEdited();
 }
 
 void editorFreeRow(erow *row) {
+  forgetTokens(row);
   free(row->render);
   free(row->chars);
   free(row->hl);
@@ -755,7 +534,7 @@ void editorDelRow(int at) {
   for (int j = at; j < E.numrows - 1; j++) E.row[j].idx--;
   E.numrows--;
   editorUpdateSyntax(at);
-  E.dirty++;
+  markEdited();
 }
 
 static void editorRowInsertString(erow *row, int at, const char *text, size_t len) {
@@ -766,43 +545,28 @@ static void editorRowInsertString(erow *row, int at, const char *text, size_t le
   memcpy(row->chars + at, text, len);
   row->size += len;
   editorUpdateRow(row);
-  E.dirty++;
+  markEdited();
 }
 
 static void eraseBytes(erow *row, int start, int end) {
   memmove(row->chars + start, row->chars + end, row->size - end + 1);
   row->size -= end - start;
   editorUpdateRow(row);
-  E.dirty++;
+  markEdited();
 }
 
 /*** editor operations ***/
 
-// Mirror an edit at the end of a \begin name in its \end counterpart.
-// Only touch a matching name prefix and a complete character boundary.
-static void mirrorEdit(int at, const char *insert, int len) {
-  erow *row = &E.row[E.cy];
-  if (row->chars[E.cx] != '}') return;
-  int i = at;
-  while (i > 0 && !is_separator(row->chars[i-1]) && row->chars[i-1] != '\\') --i;
-  if (!i || strncmp(row->chars + i - 1, "\\begin{", 7) != 0) return;
-  int prefix = at - (i + 6);
-  if (prefix < 0) return;
-  for (int j = E.cy; j < E.numrows; ++j) {
-    erow *other = &E.row[j];
-    char *match = strstr(other->chars, "\\end{");
-    if (!match) continue;
-    int offset = (match - other->chars) + 5 + prefix;
-    if (offset >= other->size || memcmp(match + 5, row->chars + i + 6, prefix) ||
-        utf8::ceilBoundary(other->chars, other->size, offset) != offset) return;
-    if (insert && other->chars[offset] == '}')
-      editorRowInsertString(other, offset, insert, len);
-    else if (!insert && other->chars[offset] != '}') {
-      int end = utf8::next(other->chars, other->size, offset);
-      if (other->chars[end] == '}') eraseBytes(other, offset, end);
-    }
+// Apply the later edit first. This also keeps source offsets valid for
+// \begin{...} and \end{...} on the same row.
+static void mirrorEdit(int from, int to, const char *insert, int len) {
+  if (insert && len == 1 && (isspace((unsigned char)*insert) || strchr("{}\\%", *insert)))
     return;
-  }
+  auto target = tex::mirrorTarget(E.row, E.numrows, E.cy, from, to);
+  if (!target) return;
+  erow *row = &E.row[target->row];
+  if (insert) editorRowInsertString(row, target->byte, insert, len);
+  else eraseBytes(row, target->byte, target->byte + to - from);
 }
 
 void editorInsertChar(int c) {
@@ -810,9 +574,9 @@ void editorInsertChar(int c) {
   char bytes[4];
   int len = utf8::encode(c, bytes);
   int at = E.cx;
+  mirrorEdit(at, at, bytes, len);
   editorRowInsertString(&E.row[E.cy], at, bytes, len);
   E.cx += len;
-  mirrorEdit(at, bytes, len);
   snapCursor();
 }
 
@@ -834,8 +598,8 @@ void editorInsertNewline() {
 }
 
 // Clipboard text and generated TeX are literal data, never keyboard commands.
-static void editorInsertText(const char *text) {
-  if (!*text) return;
+static bool editorInsertText(const char *text) {
+  if (!*text) return false;
   int start = E.cy;
   bool atEnd = start == E.numrows;
   // Keep the original buffers alive across a possible E.row reallocation.
@@ -844,7 +608,7 @@ static void editorInsertText(const char *text) {
   if (bytes >= (size_t)(INT_MAX - original.size) ||
       bytes >= (size_t)(INT_MAX - E.numrows)) {
     editorSetStatusMessage("Text too large to insert.");
-    return;
+    return false;
   }
 
   int breaks = 0;
@@ -874,17 +638,43 @@ static void editorInsertText(const char *text) {
   }
 
   // The unchanged suffix previously inherited the original row's state.
-  if (!atEnd) E.row[last].hl_multiline_math = original.hl_multiline_math;
+  if (!atEnd) {
+    E.row[last].state = original.state;
+    E.row[last].analysed = true;
+  }
   editorFreeRow(&original);
   E.cy = last;
   snapCursor();
   clearHighlight();
-  E.dirty++;
-  int end = editorUpdateSyntax(start, last);
-  for (int i = start; i < end; ++i) spellRowCheck(&E.row[i]);
-  editorSetStatusMessage("");
-  // Only a subsequent keyboard Tab may accept a suggestion at the new cursor.
-  detectSnippet();
+  markEdited();
+  editorUpdateSyntax(start, last);
+  return true;
+}
+
+static tex::Completion currentCompletion() {
+  if (selecting || E.cy >= E.numrows) return {};
+  const erow &row = E.row[E.cy];
+  return tex::completion(commands, row.tokens(), row.text(), E.cx);
+}
+
+static void completeOrTab() {
+  auto candidate = currentCompletion();
+  if (candidate.expansion.empty()) {
+    editorInsertChar('\t');
+    return;
+  }
+  auto suffix = candidate.expansion.substr(candidate.typed);
+  auto marker = suffix.find('|');
+  int row = E.cy, byte = E.cx;
+  if (marker != suffix.npos) suffix.erase(marker, 1);
+  if (!editorInsertText(suffix.c_str())) return;
+  // Templates put the cursor on the first line, including \begin's
+  // multiline expansion. The insertion itself never dispatches keystrokes.
+  if (marker != suffix.npos) {
+    E.cy = row;
+    E.cx = byte + marker;
+    snapCursor();
+  }
 }
 
 void editorDelChar() {
@@ -894,8 +684,8 @@ void editorDelChar() {
   if (E.cx > 0) {
     int end = E.cx;
     E.cx = utf8::previous(row->chars, end);
+    mirrorEdit(E.cx, end, NULL, 0);
     eraseBytes(row, E.cx, end);
-    mirrorEdit(E.cx, NULL, 0);
   } else {
     E.cx = E.row[E.cy - 1].size;
     editorRowInsertString(&E.row[E.cy - 1], E.cx, row->chars, row->size);
@@ -914,6 +704,7 @@ static void eraseSelection(Position start, Position end) {
   if (end.row == E.numrows && !start.byte) {
     while (E.numrows > start.row) editorDelRow(E.numrows - 1);
   } else if (start.row == end.row) {
+    mirrorEdit(start.byte, end.byte, NULL, 0);
     eraseBytes(first, start.byte, end.byte);
   } else {
     eraseBytes(first, start.byte, first->size);
@@ -996,6 +787,8 @@ static FILE *archiveMember(const char *filename, const char *member) {
   return fp;
 }
 
+static void readTeXLog(FILE *fp, bool saved = true);
+
 static bool editorOpen(const char *filename) {
   const char *templatePath = "/usr/local/src/TeX-edit/template.pdf";
   const char *path = filename ? filename : templatePath;
@@ -1027,13 +820,15 @@ static bool editorOpen(const char *filename) {
   if (filename) {
     E.filename = strdup(filename);
     if (!E.filename) die("strdup");
-    spellCheck();
   }
   E.dirty = 0;
+  FILE *log = archiveMember(path, "main.log");
+  if (log) {
+    readTeXLog(log);
+    fclose(log);
+  }
   return true;
 }
-
-static void readTeXLog(FILE *fp, bool saved = true);
 
 // Ctrl-E rebuilds the last saved source. Unsaved edits stay in E.row.
 void compileOnly() {
@@ -1085,6 +880,25 @@ void viewTeXLog() {
   return;
 }
 
+// pdfTeX prints "l.N <source up through the offending command>". Only
+// mark an exact match. Truncated lines and macro expansion traces may
+// identify a different token or file, so leave those in the log.
+static void recordUndefined(const char *line) {
+  if (strncmp(line, "l.", 2)) return;
+  char *end;
+  long number = strtol(line + 2, &end, 10);
+  if (*end != ' ' || number < 1 || number > E.numrows) return;
+  const auto &row = E.row[number - 1];
+  std::string_view prefix(end + 1);
+  if (row.text().substr(0, prefix.size()) != prefix) return;
+  for (const auto &t : row.tokens()) {
+    if ((size_t)t.end == prefix.size() && t.kind == tex::Kind::Word) {
+      undefinedCommands.emplace(row.idx, t.start);
+      return;
+    }
+  }
+}
+
 // The document's packages and fonts decide what pdfLaTeX can typeset.
 // Prefer an actual Unicode error over earlier warnings and include TeX's
 // source line if available. A successful archive write can still have errors.
@@ -1092,16 +906,26 @@ static void readTeXLog(FILE *fp, bool saved) {
   char *line = NULL;
   size_t cap = 0;
   char problem[256] = "", warning[256] = "", unicode[128] = "";
-  bool context = false;
+  // Ctrl-E compiles the saved source. Never attach those locations to
+  // a buffer with unsaved edits.
+  bool annotate = saved && !E.dirty;
+  if (annotate) undefinedCommands.clear();
+  bool undefined = false, context = false, needLine = false;
   int number = 0;
   while (getline(&line, &cap, fp) != -1) {
     line[strcspn(line, "\r\n")] = '\0';
+    if (annotate && undefined) recordUndefined(line);
+    undefined = !strcmp(line, "! Undefined control sequence.");
     if (*unicode) {
-      if (sscanf(line, "l.%d", &number) == 1 || line[0] == '!') break;
+      // Keep reading for other undefined commands even after finding
+      // the line number of the first Unicode error.
+      if (needLine && (sscanf(line, "l.%d", &number) == 1 || line[0] == '!'))
+        needLine = false;
       continue;
     }
     const char *character = strstr(line, "Unicode character ");
     if (line[0] == '!' && character) {
+      needLine = true;
       snprintf(unicode, sizeof(unicode), "%s", character + strlen("Unicode character "));
     } else if (context) {
       size_t used = strlen(problem);
@@ -1255,7 +1079,10 @@ void openInkscape() {
 
   char reference[sizeof("\\includesvg{}") + NAME_MAX];
   snprintf(reference, sizeof(reference), "\\includesvg{%s}", name);
-  editorInsertText(reference);
+  if (!editorInsertText(reference)) {
+    free(name);
+    return;
+  }
   addFigureName(name);
   if (!runTool(NULL, NULL, "inkscape", name))
     editorSetStatusMessage("Figure created, but Inkscape could not open it.");
@@ -1335,6 +1162,8 @@ void editorDrawRows(struct abuf *ab) {
       }
     } else {
       erow *row = &E.row[filerow];
+      auto token = row->tokens().begin();
+      int tokenEnd = 0, tokenStyle = HL_NORMAL;
       int col = 0, currentColor = 39;
       for (int i = 0; i < row->size;) {
         int start = i, width;
@@ -1350,7 +1179,12 @@ void editorDrawRows(struct abuf *ab) {
 
         // Syntax is indexed by byte. Emit one style for the whole cluster,
         // never an ANSI escape between its bytes or combining marks.
-        int hl = row->hl[start];
+        while (token != row->tokens().end() && token->start <= start) {
+          tokenEnd = token->end;
+          if (start < tokenEnd) tokenStyle = commandStyle(*row, *token);
+          ++token;
+        }
+        int hl = start < tokenEnd ? tokenStyle : row->hl[start];
         int color = hl == HL_NORMAL ? 39 : editorSyntaxToColor(hl);
         if (color != currentColor) {
           char buf[16];
@@ -1426,8 +1260,17 @@ void editorDrawStatusBar(struct abuf *ab) {
 
 void editorDrawMessageBar(struct abuf *ab) {
   abAppend(ab, "\x1b[K", 3);
-  if (time(NULL) - E.statusmsg_time < 5)
+  if (*E.statusmsg && time(NULL) - E.statusmsg_time < 5) {
     appendLabel(ab, E.statusmsg, E.screencols);
+  } else {
+    auto candidate = currentCompletion();
+    if (!candidate.expansion.empty()) {
+      std::string hint = "Press tab to autocomplete: \\" + candidate.expansion;
+      auto newline = hint.find('\n');
+      if (newline != hint.npos) hint.resize(newline);
+      appendLabel(ab, hint.c_str(), E.screencols);
+    }
+  }
 }
 
 void editorRefreshScreen() {
@@ -1560,31 +1403,12 @@ char *editorPrompt(const char *prompt, const char *(*validate)(const char *)) {
 // Swap the source text while keeping each row's index in place. Rebuild
 // both rendered rows because their syntax depends on the preceding line.
 void swapRow(int a , int b){
-  int tempsize = E.row[a].size;
-  char* tempchars = E.row[a].chars;
-
-  E.row[a].size = E.row[b].size;
-  E.row[a].chars = (char*)malloc(E.row[b].size + 1);
-  memcpy(E.row[a].chars, E.row[b].chars, E.row[b].size);
-  E.row[a].chars[E.row[b].size] = '\0';
-
-  E.row[a].rsize = 0;
-  E.row[a].render = NULL;
-  E.row[a].hl = NULL;
-  E.row[a].hl_multiline_math = 0;
-  editorUpdateRow(&E.row[a]);
-
-  E.row[b].size = tempsize;
-  E.row[b].chars = (char*)malloc(tempsize + 1);
-  memcpy(E.row[b].chars, tempchars, tempsize);
-  E.row[b].chars[tempsize] = '\0';
-
-  E.row[b].rsize = 0;
-  E.row[b].render = NULL;
-  E.row[b].hl = NULL;
-  E.row[b].hl_multiline_math = 0;
-  editorUpdateRow(&E.row[b]);
-  E.dirty++;
+  std::swap(E.row[a].size, E.row[b].size);
+  std::swap(E.row[a].chars, E.row[b].chars);
+  renderRow(&E.row[a]);
+  renderRow(&E.row[b]);
+  editorUpdateSyntax(std::min(a, b), std::max(a, b));
+  markEdited();
 }
 
 // Shift uses the same grapheme and cell movements as the ordinary arrows.
@@ -1636,7 +1460,6 @@ void editorCtrlMoveCursor(int key) {
     case CTRL_ARROW_LEFT:
     case CTRL_ARROW_RIGHT:
       moveWord(key == CTRL_ARROW_RIGHT, false);
-      detectSnippet();
       break;
     case CTRL_ARROW_UP:
     {
@@ -1707,7 +1530,6 @@ void editorProcessKeypress(int c) {
     case '\r':
       clearHighlight();
       editorInsertNewline();
-      spellCheck();
       break;
 
     case CTRL_KEY('A'):
@@ -1811,7 +1633,6 @@ void editorProcessKeypress(int c) {
     case CTRL_ARROW_RIGHT:
       editorCtrlMoveCursor(c);
       clearHighlight();
-      spellCheck();
       break;
 
     case SHIFT_ARROW_UP:
@@ -1827,12 +1648,7 @@ void editorProcessKeypress(int c) {
       break;
 
     case '\t':
-      if (key_commands.canAutoComplete) {
-        autoComplete(key_commands);
-      } else {
-        editorInsertChar(c);
-      }
-      spellCheck();
+      completeOrTab();
       clearHighlight();
       break;
 
@@ -1858,8 +1674,6 @@ void editorProcessKeypress(int c) {
         editorDelChar();
       }
       clearHighlight();
-      detectSnippet();
-      spellCheck();
       break;
 
     case PAGE_UP:
@@ -1874,8 +1688,6 @@ void editorProcessKeypress(int c) {
     case ARROW_LEFT:
     case ARROW_RIGHT:
       editorMoveCursor(c);
-      detectSnippet();
-      spellCheck();
       clearHighlight();
       break;
 
@@ -1886,8 +1698,6 @@ void editorProcessKeypress(int c) {
 
     default:
       editorInsertChar(c);
-      detectSnippet();
-      spellCheck();
       clearHighlight();
       break;
   }
@@ -1915,18 +1725,17 @@ void initEditor() {
   E.screenrows -= 2;
 }
 
-void handleResize(int unused) {
-  (void)unused;
+static void resizeEditor() {
   if (getWindowSize(&E.screenrows, &E.screencols) == -1) die("getWindowSize");
   E.screenrows -= 2;
   editorRefreshScreen();
-
 }
 
 int main(int argc, char *argv[]) {
 
   enableRawMode();
   initEditor();
+  commands.loadPersonal();
   const char *filename = argc >= 2 ? argv[1] : NULL;
   if (!editorOpen(filename)) {
     fprintf(stderr, "Cannot load main.tex from %s. Opening aborted.\r\n",
@@ -1936,7 +1745,7 @@ int main(int argc, char *argv[]) {
   
   editorSetStatusMessage("HELP: Ctrl-S = save | Ctrl-Q = quit");
 
-  signal(SIGWINCH, handleResize);
+  signal(SIGWINCH, [](int) { resized = 1; });
 
   while (1) {
     editorRefreshScreen();

@@ -1,9 +1,8 @@
-"""Reproduce open issues in disposable documents using the real editor."""
+"""Regression cases for previously reported editor bugs."""
 
 import os
 import resource
 import shutil
-import unittest
 from zipfile import ZipFile
 
 from tests.support import (
@@ -11,13 +10,6 @@ from tests.support import (
     SHIFT_RIGHT, ProjectTest, ctrl, executable,
 )
 from tests.test_documents import article
-
-
-def known_bug(test):
-    """Remove this marker from a test when its bug is fixed."""
-    if os.environ.get("TEX_EDIT_STRICT") == "1":
-        return test
-    return unittest.expectedFailure(test)
 
 
 class KnownBugTests(ProjectTest):
@@ -279,7 +271,6 @@ class KnownBugTests(ProjectTest):
         editor.quit(ctrl("p"))
         self.assertEqual(self.saved_source(), article("A\tB\nCA\tB").encode())
 
-    @known_bug
     def test_12_renaming_outer_environment_preserves_inner_pair(self):
         editor = self.edit("\\begin{figure}\n\\begin{center}\n\\end{center}\n\\end{figure}\n")
         editor.press(END, LEFT, "*")
@@ -296,14 +287,12 @@ class KnownBugTests(ProjectTest):
         self.assertEqual(editor.lines[:2], ["abc", "def"])
         self.assertNotIn("\x1b[7m", after_enter)
 
-    @known_bug
     def test_14_home_cancels_completion_at_previous_position(self):
         editor = self.edit("\n")
         editor.press(r"\xr", HOME, "\t")
         self.assertEqual(editor.lines[0], r" \xr")
         self.assertEqual(editor.cursor, (1, 2))
 
-    @known_bug
     def test_14_enter_cancels_completion_on_previous_line(self):
         editor = self.edit("\n")
         editor.press(r"\xr", "\r", "\t")
